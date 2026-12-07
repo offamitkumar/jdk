@@ -2252,7 +2252,8 @@ int MacroAssembler::ic_check(int end_alignment) {
   z_bre(success);
 
   bind(failure);
-  load_const(R1_scratch, AddressLiteral(SharedRuntime::get_ic_miss_stub()));
+  load_const(R1_scratch, AddressLiteral(SharedRuntime::get_ic_miss_stub(),
+                                         runtime_call_Relocation::spec()));
   z_br(R1_scratch);
   bind(success);
 
@@ -2474,7 +2475,11 @@ void MacroAssembler::call_VM_leaf_static(address entry_point, Register arg_1, Re
 
 // Don't use detour via call_c(reg).
 address MacroAssembler::call_c(address function_entry) {
-  load_const(Z_R1, function_entry);
+  // Emit a relocation so that the call target can be fixed up when this
+  // code is relocated (for example when a code blob is loaded from the
+  // AOT code cache).
+  AddressLiteral dest(function_entry, runtime_call_Relocation::spec());
+  load_const(Z_R1, dest);
   return call(Z_R1);
 }
 
@@ -6217,7 +6222,9 @@ void MacroAssembler::stop(int type, const char* msg, int id) {
   get_PC(Z_R14);     // Following code pushes a frame without entering a new function. Use current pc as return address.
   save_return_pc();  // Saves return pc Z_R14.
   push_frame_abi160(0);
-  call_VM_leaf(CAST_FROM_FN_PTR(address, stop_on_request), Z_ARG1, Z_ARG2);
+  // The stop helper is only reached on a fatal condition and never needs
+  // patching, so avoid emitting a relocateable call for it.
+  call_VM_leaf_static(CAST_FROM_FN_PTR(address, stop_on_request), Z_ARG1, Z_ARG2);
   // The plain disassembler does not recognize illtrap. It instead displays
   // a 32-bit value. Issuing two illtraps assures the disassembler finds
   // the proper beginning of the next instruction.

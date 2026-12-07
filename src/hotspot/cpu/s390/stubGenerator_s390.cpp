@@ -3442,7 +3442,8 @@ class StubGenerator: public StubCodeGenerator {
     __ restore_return_pc();
 
     // VM-Call indicates deoptimization required
-    __ load_const_optimized(Z_R1_scratch, SharedRuntime::get_handle_wrong_method_stub());
+    __ load_const(Z_R1_scratch, AddressLiteral(SharedRuntime::get_handle_wrong_method_stub(),
+                                               runtime_call_Relocation::spec()));
     __ z_br(Z_R1_scratch);
 
     store_stub(stub_id, start, __ pc());

@@ -88,7 +88,8 @@ void LIR_Assembler::clinit_barrier(ciMethod* method) {
   metadata2reg(method->holder()->constant_encoding(), klass);
   __ clinit_barrier(klass, Z_thread, &L_skip_barrier /*L_fast_path*/);
 
-  __ load_const_optimized(klass, SharedRuntime::get_handle_wrong_method_stub());
+  __ load_const(klass, AddressLiteral(SharedRuntime::get_handle_wrong_method_stub(),
+                                      runtime_call_Relocation::spec()));
   __ z_br(klass);
 
   __ bind(L_skip_barrier);

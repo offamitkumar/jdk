@@ -1080,7 +1080,8 @@ static void gen_c2i_adapter(MacroAssembler *masm,
     Register klass = Z_R1_scratch;
     __ load_method_holder(klass, Z_method);
     __ clinit_barrier(klass, Z_thread, &L_skip_barrier);
-    __ load_const_optimized(klass, SharedRuntime::get_handle_wrong_method_stub());
+    __ load_const(klass, AddressLiteral(SharedRuntime::get_handle_wrong_method_stub(),
+                                        runtime_call_Relocation::spec()));
     __ z_br(klass);
 
     __ bind(L_skip_barrier);
@@ -2462,7 +2463,8 @@ nmethod *SharedRuntime::generate_native_wrapper(MacroAssembler *masm,
     __ load_const_optimized(klass, md.value());
     __ clinit_barrier(klass, Z_thread, &L_skip_barrier /*L_fast_path*/);
 
-    __ load_const_optimized(klass, SharedRuntime::get_handle_wrong_method_stub());
+    __ load_const(klass, AddressLiteral(SharedRuntime::get_handle_wrong_method_stub(),
+                                        runtime_call_Relocation::spec()));
     __ z_br(klass);
 
     __ bind(L_skip_barrier);
@@ -3112,7 +3114,8 @@ static void gen_inline_cache_check(MacroAssembler *masm, Label& skip_fixup) {
   __ z_bre(skip_fixup);
 
   // Jump to IC miss handler
-  __ load_const(Z_R1_scratch, AddressLiteral(SharedRuntime::get_ic_miss_stub()));
+  __ load_const(Z_R1_scratch, AddressLiteral(SharedRuntime::get_ic_miss_stub(),
+                                             runtime_call_Relocation::spec()));
   __ z_br(Z_R1_scratch);
 }
 
@@ -3928,8 +3931,8 @@ RuntimeStub* SharedRuntime::generate_throw_exception(StubId id, address runtime_
     return blob->as_runtime_stub();
   }
 
-  int insts_size = 256;
-  int locs_size  = 0;
+  int insts_size = 512;
+  int locs_size  = 64;
 
   ResourceMark rm;
   const char* timer_msg = "SharedRuntime generate_throw_exception";

@@ -183,8 +183,10 @@ void BarrierSetAssembler::nmethod_entry_barrier(MacroAssembler* masm) {
   __ align(4, __ offset() + OFFSET_TO_PATCHABLE_DATA); // must align the following block which requires atomic updates
   __ block_comment("nmethod_entry_barrier (nmethod_entry_barrier) {");
 
-    // Load jump addr:
-    __ load_const(Z_R1_scratch, (uint64_t)StubRoutines::method_entry_barrier()); // 2*6 bytes
+    // Load jump addr.  Use a runtime-call relocation so that the target is
+    // patched when this code is restored from the AOT code cache.
+    __ load_const(Z_R1_scratch,
+                  AddressLiteral(StubRoutines::method_entry_barrier(), runtime_call_Relocation::spec())); // 2*6 bytes
 
     // Load value from current java object:
     __ z_lg(Z_R0_scratch, in_bytes(bs_nm->thread_disarmed_guard_value_offset()), Z_thread); // 6 bytes
@@ -229,7 +231,8 @@ void BarrierSetAssembler::c2i_entry_barrier(MacroAssembler *masm, Register tmp1,
 
   __ bind(bad_call);
 
-  __ load_const_optimized(tmp1, SharedRuntime::get_handle_wrong_method_stub());
+  __ load_const(tmp1, AddressLiteral(SharedRuntime::get_handle_wrong_method_stub(),
+                                     runtime_call_Relocation::spec()));
   __ z_br(tmp1);
 
   __ bind(skip_barrier);
