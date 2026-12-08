@@ -1148,9 +1148,14 @@ void MachPrologNode::emit(C2_MacroAssembler *masm, PhaseRegAlloc *ra_) const {
     Label L_skip_barrier;
     Register klass = Z_R1_scratch;
 
-    // Notify OOP recorder (don't need the relocation)
+    // Notify OOP recorder. AOT preloaded code needs the relocation because
+    // the metadata address is not valid in the production run.
     AddressLiteral md = __ constant_metadata_address(C->method()->holder()->constant_encoding());
-    __ load_const_optimized(klass, md.value());
+    if (C->for_aot_preload()) {
+      __ load_const(klass, md);
+    } else {
+      __ load_const_optimized(klass, md.value());
+    }
     __ clinit_barrier(klass, Z_thread, &L_skip_barrier /*L_fast_path*/);
 
     __ load_const(klass, AddressLiteral(SharedRuntime::get_handle_wrong_method_stub(),
@@ -4555,12 +4560,11 @@ instruct loadConP_pcrelTOC(iRegP dst, immP src) %{
       }
     } else if (constant_reloc == relocInfo::metadata_type) {
       AddressLiteral a = __ constant_metadata_address((Metadata *)$src$$constant);
-      address const_toc_addr = __ address_constant((address)a.value(), RelocationHolder::none);
-      if (const_toc_addr == nullptr) {
+      bool success = __ load_relocated_const_from_toc($dst$$Register, a);
+      if (!success) {
         Compile::current()->env()->record_out_of_memory_failure();
         return;
       }
-      __ load_long_pcrelative($dst$$Register, const_toc_addr);
     } else {          // Non-oop pointers, e.g. card mark base, heap top.
       address long_address = __ long_constant((jlong)$src$$constant);
       if (long_address == nullptr) {

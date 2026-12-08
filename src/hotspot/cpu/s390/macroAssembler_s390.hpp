@@ -953,6 +953,9 @@ class MacroAssembler: public Assembler {
     return load_long_pcrelative_size();
   }
   bool load_oop_from_toc(Register dst, AddressLiteral& a, Register Rtoc = noreg);
+  // Load a non-oop constant from the TOC and record a relocation that
+  // patches the constant pool entry rather than the load instruction.
+  bool load_relocated_const_from_toc(Register dst, AddressLiteral& a, Register Rtoc = noreg);
   static intptr_t get_const_from_toc(address pc);
   static void     set_const_in_toc(address pc, unsigned long new_data, CodeBlob *cb);
 

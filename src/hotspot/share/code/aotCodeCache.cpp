@@ -2669,6 +2669,13 @@ AOTCodeEntry* AOTCodeCache::write_nmethod(nmethod* nm, bool for_preload) {
   assert(!nm->has_clinit_barriers() || (ClassInitBarrierMode > 0), "sanity");
   _compile_id = nm->compile_id();
   _comp_level = nm->comp_level();
+#ifdef S390
+  // C1 nmethods still contain constants that are not yet relocated by the
+  // s390 AOT loader.  Keep them out of the cache until that is implemented.
+  if (nm->comp_level() < CompLevel_full_optimization) {
+    return nullptr;
+  }
+#endif
   Method* method = nm->method();
   if (!AOTCacheAccess::can_generate_aot_code(method)) {
     ResourceMark rm;
@@ -3230,7 +3237,8 @@ bool AOTCodeCache::write_relocations(CodeBlob& code_blob, RelocIterator& iter,
       case relocInfo::virtual_call_type:  // Fall through. They all call resolve_*_call blobs.
       case relocInfo::opt_virtual_call_type:
       case relocInfo::static_call_type:
-      case relocInfo::runtime_call_type: {
+      case relocInfo::runtime_call_type:
+      case relocInfo::runtime_call_w_cp_type: {
         CallRelocation* r = (CallRelocation*)iter.reloc();
         address dest = r->destination();
         int id;
@@ -3262,9 +3270,6 @@ bool AOTCodeCache::write_relocations(CodeBlob& code_blob, RelocIterator& iter,
         reloc_data.at_put(idx, id);
         break;
       }
-      case relocInfo::runtime_call_w_cp_type:
-        log_debug(aot, codecache, reloc)("runtime_call_w_cp_type relocation is not implemented");
-        return false;
       case relocInfo::trampoline_stub_type: {
         address dest = ((trampoline_stub_Relocation*)iter.reloc())->destination();
         int id = _table->id_for_address(dest, iter, &code_blob, true /* assert_for_unknown_address */);
@@ -3421,10 +3426,27 @@ void AOTCodeReader::read_relocations(CodeBlob *code_blob, RelocIterator& iter,
         }
         break;
       }
-      case relocInfo::runtime_call_w_cp_type:
-        // this relocation should not be in cache (see write_relocations)
-        assert(false, "runtime_call_w_cp_type relocation is not implemented");
+      case relocInfo::runtime_call_w_cp_type: {
+        int id = reloc_data[j];
+        if (id != NO_RELOCATION_ID) { // Skip relocation with such ID
+          address dest = _cache->address_for_id(id);
+#ifdef S390
+          // The call target is held in the constant pool. Update it before
+          // patching the call sequence since call_far_patchable() does not
+          // rewrite the constant pool entry when it keeps using it.
+          runtime_call_w_cp_Relocation* r = (runtime_call_w_cp_Relocation*)iter.reloc();
+          int toc_offset = r->get_constant_pool_offset();
+          if (toc_offset >= 0) {
+            address ctable = code_blob->ctable_begin();
+            *(address*)(ctable + toc_offset) = dest;
+          }
+          r->set_destination(dest);
+#else
+          ShouldNotReachHere();
+#endif
+        }
         break;
+      }
       case relocInfo::trampoline_stub_type: {
         int id = reloc_data[j];
         address dest = _cache->address_for_id(id);

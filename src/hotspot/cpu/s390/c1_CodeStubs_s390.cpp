@@ -491,7 +491,10 @@ void PatchingStub::emit_code(LIR_Assembler* ce) {
     __ block_comment("patch entry point");
   }
   // Cannot use call_c_opt() because its size is not constant.
-  __ load_const(Z_R1_scratch, target); // Must not optimize in order to keep constant _patch_info_offset constant.
+  // Add a runtime_call relocation so that the target is patched when this
+  // method is loaded from the AOT code cache.  Must not optimize in order to
+  // keep constant _patch_info_offset constant.
+  __ load_const(Z_R1_scratch, AddressLiteral(target, runtime_call_Relocation::spec()));
   __ z_basr(Z_R14, Z_R1_scratch);
   assert(_patch_info_offset == (patch_info_pc - __ pc()), "must not change");
   ce->add_call_info_here(_info);

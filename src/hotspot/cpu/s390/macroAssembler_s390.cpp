@@ -2576,12 +2576,12 @@ bool MacroAssembler::call_far_patchable(address target, int64_t tocOffset) {
   const address start_pc = pc();
   const intptr_t       start_off = offset();
   assert(!call_far_patchable_requires_alignment_nop(start_pc), "call_far_patchable requires aligned address");
-  const ptrdiff_t      dist      = (ptrdiff_t)(target - (start_pc + 2)); // Prepend each BRASL with a nop.
   const bool emit_target_to_pool = (tocOffset == -2) && !code_section()->scratch_emit();
-  const bool emit_relative_call  = !emit_target_to_pool &&
-                                   RelAddr::is_in_range_of_RelAddr32(dist) &&
-                                   ReoptimizeCallSequences &&
-                                   !code_section()->scratch_emit();
+  // Do not shorten runtime calls to BRASL.  Such calls carry no relocation, so
+  // their targets cannot be patched when the code is loaded from the AOT code
+  // cache in a different process.  Always use the LGRL + BASR form and record
+  // the runtime_call_w_cp relocation instead.
+  const bool emit_relative_call  = false;
 
   if (emit_relative_call) {
     // Add padding to get the same size as below.
@@ -5163,12 +5163,34 @@ bool MacroAssembler::load_const_from_toc(Register dst, AddressLiteral& a, Regist
 }
 
 bool MacroAssembler::load_oop_from_toc(Register dst, AddressLiteral& a, Register Rtoc) {
-  int     tocOffset = store_oop_in_toc(a);
+  int     tocOffset = store_const_in_toc(a);
   if (tocOffset == -1) return false;
   address tocPos    = tocOffset + code()->consts()->start();
   assert((address)code()->consts()->start() != nullptr, "Please add CP address");
 
+  // Emit the section_word relocation first so that AOT loading fixes the load
+  // instruction to point at the new constant pool before the oop relocation
+  // patches the entry there.
+  address instr = pc();
   load_addr_pcrelative(dst, tocPos);
+  relocate(instr, a.rspec(), relocInfo::pcrel_data_format);
+  return true;
+}
+
+bool MacroAssembler::load_relocated_const_from_toc(Register dst, AddressLiteral& a, Register Rtoc) {
+  int     tocOffset = store_const_in_toc(a);
+  if (tocOffset == -1) return false;
+  address tocPos    = tocOffset + code()->consts()->start();
+  assert((address)code()->consts()->start() != nullptr, "Please add CP address");
+
+  // The relocation has to patch the constant pool entry, not the load
+  // instruction, because the load instruction only encodes the entry address.
+  // Emit the section_word relocation first so that AOT loading fixes the load
+  // instruction to point at the new constant pool before the data relocation
+  // patches the entry there.
+  address instr = pc();
+  load_long_pcrelative(dst, tocPos);
+  relocate(instr, a.rspec(), relocInfo::pcrel_data_format);
   return true;
 }
 

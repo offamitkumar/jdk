@@ -126,10 +126,11 @@ inline void MacroAssembler::set_oop_constant(jobject obj, Register d) {
 }
 
 // Adds MetaData constant md to TOC and loads it from there.
-// md is added to the oop_recorder, but no relocation is added.
+// The relocation is needed so that the constant pool entry is patched when
+// the code is loaded from the AOT code cache.
 inline bool MacroAssembler::set_metadata_constant(Metadata* md, Register d) {
   AddressLiteral a = constant_metadata_address(md);
-  return load_const_from_toc(d, a, d); // Discards the relocation.
+  return load_relocated_const_from_toc(d, a, d);
 }
 
 
