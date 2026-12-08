@@ -2669,13 +2669,6 @@ AOTCodeEntry* AOTCodeCache::write_nmethod(nmethod* nm, bool for_preload) {
   assert(!nm->has_clinit_barriers() || (ClassInitBarrierMode > 0), "sanity");
   _compile_id = nm->compile_id();
   _comp_level = nm->comp_level();
-#ifdef S390
-  // C1 nmethods still contain constants that are not yet relocated by the
-  // s390 AOT loader.  Keep them out of the cache until that is implemented.
-  if (nm->comp_level() < CompLevel_full_optimization) {
-    return nullptr;
-  }
-#endif
   Method* method = nm->method();
   if (!AOTCacheAccess::can_generate_aot_code(method)) {
     ResourceMark rm;

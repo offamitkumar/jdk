@@ -189,6 +189,7 @@ class MacroAssembler: public Assembler {
   long toc_distance();
  public:
   void load_toc(Register Rtoc);
+  void load_aotrc_address(Register reg, address a);
   void load_long_pcrelative(Register Rdst, address dataLocation);
   static int load_long_pcrelative_size() { return 6; }
   void load_addr_pcrelative(Register Rdst, address dataLocation);
@@ -858,6 +859,7 @@ class MacroAssembler: public Assembler {
 
   // Klass oop manipulations if compressed.
   void load_metadata(Register dst, Register src);
+  void load_klass_base(Register reg);
   void encode_klass_not_null(Register dst, Register src = noreg);
   void decode_klass_not_null(Register dst, Register src);
   void decode_klass_not_null(Register dst);

@@ -27,6 +27,7 @@
 #include "asm/codeBuffer.hpp"
 #include "asm/macroAssembler.inline.hpp"
 #include "ci/ciValueKlass.hpp"
+#include "code/aotCodeCache.hpp"
 #include "code/compiledIC.hpp"
 #include "compiler/disassembler.hpp"
 #include "gc/shared/barrierSet.hpp"
@@ -953,6 +954,19 @@ void MacroAssembler::load_toc(Register Rtoc) {
   RelocationHolder rspec = internal_word_Relocation::spec(pc() + disp);
   relocate(rspec);
   z_larl(Rtoc, RelAddr::pcrel_off32(disp));  // Offset is in halfwords.
+}
+
+void MacroAssembler::load_aotrc_address(Register reg, address a) {
+#if INCLUDE_CDS
+  assert(AOTRuntimeConstants::contains(a), "address out of range for AOT runtime constants");
+  if (AOTCodeCache::is_on_for_dump()) {
+    load_const(reg, ExternalAddress(a));
+  } else {
+    load_const_optimized(reg, (intptr_t)a);
+  }
+#else
+  ShouldNotReachHere();
+#endif
 }
 
 // PCrelative TOC access.
@@ -3986,6 +4000,22 @@ void MacroAssembler::test_field_is_flat(Register flags, Label& is_flat) {
 //-------------------------------------
 
 // Klass oop manipulations if compressed.
+void MacroAssembler::load_klass_base(Register reg) {
+#if INCLUDE_CDS
+  if (AOTCodeCache::is_on_for_dump()) {
+    if (reg == Z_R0) {
+      load_const(Z_R1_scratch, ExternalAddress(CompressedKlassPointers::base_addr()));
+      z_lg(reg, 0, Z_R1_scratch);
+    } else {
+      load_const(reg, ExternalAddress(CompressedKlassPointers::base_addr()));
+      z_lg(reg, 0, reg);
+    }
+    return;
+  }
+#endif
+  load_const_optimized(reg, (intptr_t)CompressedKlassPointers::base());
+}
+
 void MacroAssembler::encode_klass_not_null(Register dst, Register src) {
   Register current = (src != noreg) ? src : dst; // Klass is in dst if no src provided. (dst == src) also possible.
   address  base    = CompressedKlassPointers::base();
@@ -3993,6 +4023,22 @@ void MacroAssembler::encode_klass_not_null(Register dst, Register src) {
   bool     need_zero_extend = base != nullptr;
 
   BLOCK_COMMENT("cKlass encoder {");
+
+  if (base != nullptr && AOTCodeCache::is_on_for_dump()) {
+    if (shift != 0) {
+      z_srlg(Z_R0, current, shift);
+    } else {
+      z_lgr(Z_R0, current);
+    }
+    load_klass_base(dst);
+    if (shift != 0) {
+      z_srlg(dst, dst, shift);
+    }
+    z_sgr(Z_R0, dst);
+    z_lgr(dst, Z_R0);
+    BLOCK_COMMENT("} cKlass encoder");
+    return;
+  }
 
 #ifdef ASSERT
   Label ok;
@@ -4089,15 +4135,23 @@ int MacroAssembler::instr_size_for_decode_klass_not_null() {
   int addbase_size = 0;
 
   if (base != nullptr) {
-    unsigned int base_h = ((unsigned long)base)>>32;
-    unsigned int base_l = (unsigned int)((unsigned long)base);
-    if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
-      addbase_size += 6; /* aih */
-    } else if ((base_h == 0) && (base_l != 0)) {
-      addbase_size += 6; /* algfi */
+    if (AOTCodeCache::is_on_for_dump()) {
+      addbase_size += 4;                 /* lgr Z_R0, dst */
+      addbase_size += load_const_size(); /* load address of base */
+      addbase_size += 6;                 /* lg */
+      addbase_size += 4;                 /* algr Z_R0, base */
+      addbase_size += 4;                 /* lgr dst, Z_R0 */
     } else {
-      addbase_size += load_const_size();
-      addbase_size += 4; /* algr */
+      unsigned int base_h = ((unsigned long)base)>>32;
+      unsigned int base_l = (unsigned int)((unsigned long)base);
+      if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
+        addbase_size += 6; /* aih */
+      } else if ((base_h == 0) && (base_l != 0)) {
+        addbase_size += 6; /* algfi */
+      } else {
+        addbase_size += load_const_size();
+        addbase_size += 4; /* algr */
+      }
     }
   }
 #ifdef ASSERT
@@ -4123,15 +4177,22 @@ void MacroAssembler::decode_klass_not_null(Register dst) {
     z_sllg(dst, dst, shift);
   }
   if (base != nullptr) {
-    unsigned int base_h = ((unsigned long)base)>>32;
-    unsigned int base_l = (unsigned int)((unsigned long)base);
-    if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
-      z_aih(dst, base_h);     // Base has no set bits in lower half.
-    } else if ((base_h == 0) && (base_l != 0)) {
-      z_algfi(dst, base_l);   // Base has no set bits in upper half.
+    if (AOTCodeCache::is_on_for_dump()) {
+      z_lgr(Z_R0, dst);
+      load_klass_base(dst);
+      z_algr(Z_R0, dst);
+      z_lgr(dst, Z_R0);
     } else {
-      load_const(Z_R0, base); // Base has set bits everywhere.
-      z_algr(dst, Z_R0);
+      unsigned int base_h = ((unsigned long)base)>>32;
+      unsigned int base_l = (unsigned int)((unsigned long)base);
+      if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
+        z_aih(dst, base_h);     // Base has no set bits in lower half.
+      } else if ((base_h == 0) && (base_l != 0)) {
+        z_algfi(dst, base_l);   // Base has no set bits in upper half.
+      } else {
+        load_const(Z_R0, base); // Base has set bits everywhere.
+        z_algr(dst, Z_R0);
+      }
     }
   }
 
@@ -4169,15 +4230,22 @@ void MacroAssembler::decode_klass_not_null(Register dst, Register src) {
   }
 
   if (base != nullptr) {
-    unsigned int base_h = ((unsigned long)base)>>32;
-    unsigned int base_l = (unsigned int)((unsigned long)base);
-    if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
-      z_aih(dst, base_h);     // Base has not set bits in lower half.
-    } else if ((base_h == 0) && (base_l != 0)) {
-      z_algfi(dst, base_l);   // Base has no set bits in upper half.
+    if (AOTCodeCache::is_on_for_dump()) {
+      z_lgr(Z_R0, dst);
+      load_klass_base(dst);
+      z_algr(Z_R0, dst);
+      z_lgr(dst, Z_R0);
     } else {
-      load_const_optimized(Z_R0, base); // Base has set bits everywhere.
-      z_algr(dst, Z_R0);
+      unsigned int base_h = ((unsigned long)base)>>32;
+      unsigned int base_l = (unsigned int)((unsigned long)base);
+      if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
+        z_aih(dst, base_h);     // Base has not set bits in lower half.
+      } else if ((base_h == 0) && (base_l != 0)) {
+        z_algfi(dst, base_l);   // Base has no set bits in upper half.
+      } else {
+        load_const_optimized(Z_R0, base); // Base has set bits everywhere.
+        z_algr(dst, Z_R0);
+      }
     }
   }
 
@@ -4359,17 +4427,23 @@ void MacroAssembler::compare_klass_ptr(Register Rop1, int64_t disp, Register Rba
       current = Z_R0;
     }
 
-    unsigned int base_h = ((unsigned long)base)>>32;
-    unsigned int base_l = (unsigned int)((unsigned long)base);
-    if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
+    if (AOTCodeCache::is_on_for_dump()) {
       lgr_if_needed(Z_R0, current);
-      z_aih(Z_R0, -((int)base_h));     // Base has no set bits in lower half.
-    } else if ((base_h == 0) && (base_l != 0)) {
-      lgr_if_needed(Z_R0, current);
-      z_agfi(Z_R0, -(int)base_l);
+      load_klass_base(Z_R1_scratch);
+      z_sgr(Z_R0, Z_R1_scratch);
     } else {
-      int pow2_offset = get_oop_base_complement(Z_R1, ((uint64_t)(intptr_t)base));
-      add2reg_with_index(Z_R0, pow2_offset, Z_R1, Rop1); // Subtract base by adding complement.
+      unsigned int base_h = ((unsigned long)base)>>32;
+      unsigned int base_l = (unsigned int)((unsigned long)base);
+      if ((base_h != 0) && (base_l == 0) && VM_Version::has_HighWordInstr()) {
+        lgr_if_needed(Z_R0, current);
+        z_aih(Z_R0, -((int)base_h));     // Base has no set bits in lower half.
+      } else if ((base_h == 0) && (base_l != 0)) {
+        lgr_if_needed(Z_R0, current);
+        z_agfi(Z_R0, -(int)base_l);
+      } else {
+        int pow2_offset = get_oop_base_complement(Z_R1, ((uint64_t)(intptr_t)base));
+        add2reg_with_index(Z_R0, pow2_offset, Z_R1, Rop1); // Subtract base by adding complement.
+      }
     }
 
     if (shift != 0) {
