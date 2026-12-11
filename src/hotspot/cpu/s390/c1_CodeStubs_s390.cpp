@@ -295,7 +295,6 @@ void NewObjectArrayStub::emit_code(LIR_Assembler* ce) {
 
   address a;
   if (_is_null_free) {
-    __ untested("NewObjectArrayStub::emit_code");
     a = Runtime1::entry_for(StubId::c1_new_null_free_array_id);
   } else {
     a = Runtime1::entry_for(StubId::c1_new_object_array_id);

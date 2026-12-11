@@ -35,6 +35,7 @@
 #include "interpreter/interp_masm.hpp"
 #include "memory/resourceArea.hpp"
 #include "nativeInst_s390.hpp"
+#include "oops/valueKlass.hpp"
 #include "oops/klass.inline.hpp"
 #include "prims/methodHandles.hpp"
 #include "registerSaver_s390.hpp"
@@ -66,6 +67,10 @@
 
 #define BLOCK_COMMENT(str) __ block_comment(str)
 #define BIND(label)        bind(label); BLOCK_COMMENT(#label ":")
+
+static inline FloatRegister safe_as_FloatRegister(VMReg r) {
+  return r->safe_as_FloatRegister();
+}
 
 #define RegisterSaver_LiveIntReg(regname) \
   { RegisterSaver::int_reg,   regname->encoding(), regname->as_VMReg() }
@@ -655,7 +660,7 @@ static void save_or_restore_arg_regs(MacroAssembler* masm, bool save,
         first = noreg;
         last  = noreg;
       }
-      FloatRegister f = r_1->as_FloatRegister();
+      FloatRegister f = safe_as_FloatRegister(r_1);
       save ? __ z_std(f, st_off, Z_SP)
            : __ z_ld( f, st_off, Z_SP);
       st_off -= wordSize;
@@ -1015,7 +1020,6 @@ static void patch_callers_callsite(MacroAssembler *masm, int adapter_size, int t
 static int compute_total_args_passed_int(const GrowableArray<SigEntry>* sig_extended) {
   int total_args_passed = 0;
   if (ValueTypePassFieldsAsArgs) {
-    assert(false, "untested: compute_total_args_passed_int");
     for (int i = 0; i < sig_extended->length(); i++) {
       BasicType bt = sig_extended->at(i)._bt;
       if (bt == T_METADATA) {
@@ -1094,7 +1098,6 @@ static void gen_c2i_adapter(MacroAssembler *masm,
   int total_args_passed = compute_total_args_passed_int(sig_extended);
   assert(total_args_passed >= 0, "total_args_passed is %d", total_args_passed);
 
-  // Adapter needs some stack space
   const int adapter_size = frame::z_top_ijava_frame_abi_size +
                            align_up(total_args_passed * wordSize, frame::alignment_in_bytes);
 
@@ -1107,23 +1110,22 @@ static void gen_c2i_adapter(MacroAssembler *masm,
 
   __ bind(skip_fixup);
 
-  // Name some registers to be used in the following code
-  Register buf_array = Z_R11;   // Array of buffered value types
-  Register buf_oop = Z_R12;     // Buffered value type oop
+  Register buf_array = Z_R11;
+  Register buf_oop = Z_R12;
   Register tmp1 = Z_R0_scratch;
   Register tmp2 = Z_R1_scratch;
 
   if (ValueTypePassFieldsAsArgs) {
-    __ untested("ValueTypePassFieldsAsArgs sharedRuntime");
-    // Is there a value type argument?
-    bool has_value_argument = false;
-    for (int i = 0; i < sig_extended->length() && !has_value_argument; i++) {
-      has_value_argument = (sig_extended->at(i)._bt == T_METADATA);
+    // Is there an inline type argument?
+    bool has_inline_argument = false;
+    for (int i = 0; i < sig_extended->length() && !has_inline_argument; i++) {
+      has_inline_argument = (sig_extended->at(i)._bt == T_METADATA);
     }
-    if (has_value_argument) {
+    if (has_inline_argument) {
       // There is at least a value type argument: we're coming from
       // compiled code so we may not have buffers to back the value
-      // objects. Allocate the buffers here with a runtime call.
+      // objects. Allocate the buffers here with a runtime call for
+      // the value arguments that needs a buffer.
       OopMap* map = RegisterSaver::save_live_registers(masm, RegisterSaver::all_registers);
 
       Label frame_pc;
@@ -1156,30 +1158,32 @@ static void gen_c2i_adapter(MacroAssembler *masm,
 
       __ bind(no_exception);
 
-      // TODO: matching aarch64's get_vm_result_oop(), to prevent the GC from visiting a
-      // stale oop reference in the thread-local slot.
-      __ z_lg(buf_array, Address(Z_thread, JavaThread::vm_result_oop_offset()));
-      __ clear_mem(Address(Z_thread, JavaThread::vm_result_oop_offset()), sizeof(oop));
+      __ get_vm_result_oop(buf_array);
     }
   }
 
-  // Since all args are passed on the stack, total_args_passed*wordSize is the
-  // space we need. We need ABI scratch area but we use the caller's since
-  // it has already been allocated.
   const int abi_scratch = frame::z_top_ijava_frame_abi_size;
   int extraspace = align_up(total_args_passed, 2) * wordSize + abi_scratch;
   Register sender_SP = Z_R10;
 
-  // Remember the senderSP so we can pop the interpreter arguments off of the stack.
-  // In addition, template interpreter expects initial_caller_sp in Z_R10.
   __ z_lgr(sender_SP, Z_SP);
 
-  // This should always fit in 14 bit immediate.
   __ resize_frame(-extraspace, Z_R0_scratch);
 
   int st_off = extraspace - wordSize;
 
   // Now write the args into the outgoing interpreter space
+
+  // next_arg_comp is the next argument from the compiler point of
+  // view (inline type fields are passed in registers/on the stack). In
+  // sig_extended, an inline type argument starts with: T_METADATA,
+  // followed by the types of the fields of the inline type and T_VOID
+  // to mark the end of the inline type. ignored counts the number of
+  // T_METADATA/T_VOID. next_vt_arg is the next inline type argument:
+  // used to get the buffer for that argument from the pool of buffers
+  // we allocated above and want to pass to the
+  // interpreter. next_arg_int is the next argument from the
+  // interpreter point of view (inline types are passed by reference).
   for (int next_arg_comp = 0, ignored = 0, next_vt_arg = 0, next_arg_int = 0;
        next_arg_comp < sig_extended->length(); next_arg_comp++) {
     assert(ignored <= next_arg_comp, "shouldn't skip over more slots than there are arguments");
@@ -1198,15 +1202,11 @@ static void gen_c2i_adapter(MacroAssembler *masm,
       }
 
       if (r_1->is_stack()) {
-        // The calling convention produces OptoRegs that ignore the preserve area (abi scratch).
-        // We must account for it here.
         int ld_off = (r_1->reg2stack() + SharedRuntime::out_preserve_stack_slots()) * VMRegImpl::stack_slot_size;
 
         if (!r_2->is_valid()) {
           __ z_mvc(Address(Z_SP, st_off), Address(sender_SP, ld_off), sizeof(void*));
         } else {
-          // longs are given 2 64-bit slots in the interpreter,
-          // but the data is passed in only 1 slot.
           if (bt == T_LONG || bt == T_DOUBLE) {
 #ifdef ASSERT
             __ clear_mem(Address(Z_SP, st_off), sizeof(void *));
@@ -1220,8 +1220,6 @@ static void gen_c2i_adapter(MacroAssembler *masm,
         if (!r_2->is_valid()) {
           __ z_st(r, st_off, Z_SP);
         } else {
-          // longs are given 2 64-bit slots in the interpreter, but the
-          // data is passed in only 1 slot.
           if (bt == T_LONG || bt == T_DOUBLE) {
 #ifdef ASSERT
             __ clear_mem(Address(Z_SP, st_off), sizeof(void *));
@@ -1232,24 +1230,21 @@ static void gen_c2i_adapter(MacroAssembler *masm,
         }
       } else {
         assert(r_1->is_FloatRegister(), "");
+        FloatRegister f = safe_as_FloatRegister(r_1);
         if (!r_2->is_valid()) {
-          __ z_ste(r_1->as_FloatRegister(), st_off, Z_SP);
+          __ z_ste(f, st_off, Z_SP);
         } else {
-          // In 64bit, doubles are given 2 64-bit slots in the interpreter, but the
-          // data is passed in only 1 slot.
-          // One of these should get known junk...
 #ifdef ASSERT
           __ z_lzdr(Z_F1);
           __ z_std(Z_F1, st_off, Z_SP);
 #endif
           st_off -= wordSize;
-          __ z_std(r_1->as_FloatRegister(), st_off, Z_SP);
+          __ z_std(f, st_off, Z_SP);
         }
       }
       st_off -= wordSize;
       next_arg_int++;
     } else {
-      // Handle value type arguments
       ignored++;
       next_arg_int++;
       int vt = 1;
@@ -1277,14 +1272,12 @@ static void gen_c2i_adapter(MacroAssembler *masm,
           }
           __ compare64_and_branch(buf_oop, (intptr_t)0, Assembler::bcondNotEqual, not_null_buffer);
 
-          // Get buffer from allocated pool
           int index = arrayOopDesc::base_offset_in_bytes(T_OBJECT) + next_vt_arg * type2aelembytes(T_OBJECT);
           __ z_lg(buf_oop, Address(buf_array, index));
           next_vt_arg++;
         } else {
           int off = sig_extended->at(next_arg_comp)._offset;
           if (off == -1) {
-            // Nullable value type argument
             VMReg reg = regs[next_arg_comp - ignored].first();
             Label L_notNull;
             if (reg->is_stack()) {
@@ -1301,9 +1294,13 @@ static void gen_c2i_adapter(MacroAssembler *masm,
           }
           assert(off > 0, "offset in object should be positive");
 
-          // Copy field from buffer to stack
           VMReg r_1 = regs[next_arg_comp - ignored].first();
           VMReg r_2 = regs[next_arg_comp - ignored].second();
+
+          if (!r_1->is_valid()) {
+            assert(!r_2->is_valid(), "must be invalid");
+            continue;
+          }
 
           if (r_1->is_stack()) {
             int ld_off = (r_1->reg2stack() + SharedRuntime::out_preserve_stack_slots()) * VMRegImpl::stack_slot_size;
@@ -1322,16 +1319,16 @@ static void gen_c2i_adapter(MacroAssembler *masm,
               __ z_stg(r, Address(buf_oop, off));
             }
           } else {
+            FloatRegister f = safe_as_FloatRegister(r_1);
             if (!r_2->is_valid()) {
-              __ z_ste(r_1->as_FloatRegister(), Address(buf_oop, off));
+              __ z_ste(f, Address(buf_oop, off));
             } else {
-              __ z_std(r_1->as_FloatRegister(), Address(buf_oop, off));
+              __ z_std(f, Address(buf_oop, off));
             }
           }
         }
       } while (vt != 0);
 
-      // Pass the buffer to the interpreter
       __ bind(not_null_buffer);
       __ z_stg(buf_oop, Address(Z_SP, st_off));
       __ bind(L_null);
@@ -1570,7 +1567,7 @@ static void float_move(MacroAssembler *masm,
       if (dst.first()->is_Register()) {
         __ mem2reg_opt(dst.first()->as_Register(), memaddr, false);
       } else {
-        __ mem2freg_opt(dst.first()->as_FloatRegister(), memaddr, false);
+        __ mem2freg_opt(safe_as_FloatRegister(dst.first()), memaddr, false);
       }
     }
   } else if (src.first()->is_Register()) {
@@ -1586,37 +1583,37 @@ static void float_move(MacroAssembler *masm,
       } else {
         if (VM_Version::has_FPSupportEnhancements()) {
           // gpr -> fpr. Exploit z10 capability of direct transfer.
-          __ z_ldgr(dst.first()->as_FloatRegister(), src.first()->as_Register());
+          __ z_ldgr(safe_as_FloatRegister(dst.first()), src.first()->as_Register());
         } else {
           // gpr -> fpr. Use work space on stack to transfer data.
           Address   stackaddr(Z_SP, workspace_offset);
 
           __ reg2mem_opt(src.first()->as_Register(), stackaddr, false);
-          __ mem2freg_opt(dst.first()->as_FloatRegister(), stackaddr, false);
+          __ mem2freg_opt(safe_as_FloatRegister(dst.first()), stackaddr, false);
         }
       }
     }
   } else {
     if (dst.first()->is_stack()) {
       // fpr -> stack
-      __ freg2mem_opt(src.first()->as_FloatRegister(),
+      __ freg2mem_opt(safe_as_FloatRegister(src.first()),
                       Address(Z_SP, reg2offset(dst.first())), false);
     } else {
       if (dst.first()->is_Register()) {
         if (VM_Version::has_FPSupportEnhancements()) {
           // fpr -> gpr.
-          __ z_lgdr(dst.first()->as_Register(), src.first()->as_FloatRegister());
+          __ z_lgdr(dst.first()->as_Register(), safe_as_FloatRegister(src.first()));
         } else {
           // fpr -> gpr. Use work space on stack to transfer data.
           Address   stackaddr(Z_SP, workspace_offset);
 
-          __ freg2mem_opt(src.first()->as_FloatRegister(), stackaddr, false);
+          __ freg2mem_opt(safe_as_FloatRegister(src.first()), stackaddr, false);
           __ mem2reg_opt(dst.first()->as_Register(), stackaddr, false);
         }
       } else {
         // fpr -> fpr
-        __ move_freg_if_needed(dst.first()->as_FloatRegister(), T_FLOAT,
-                               src.first()->as_FloatRegister(), T_FLOAT);
+        __ move_freg_if_needed(safe_as_FloatRegister(dst.first()), T_FLOAT,
+                               safe_as_FloatRegister(src.first()), T_FLOAT);
       }
     }
   }
@@ -1648,7 +1645,7 @@ static void double_move(MacroAssembler *masm,
       if (dst.first()->is_Register()) {
         __ mem2reg_opt(dst.first()->as_Register(), stackaddr);
       } else {
-        __ mem2freg_opt(dst.first()->as_FloatRegister(), stackaddr);
+        __ mem2freg_opt(safe_as_FloatRegister(dst.first()), stackaddr);
       }
     }
   } else if (src.first()->is_Register()) {
@@ -1664,37 +1661,37 @@ static void double_move(MacroAssembler *masm,
       } else {
         if (VM_Version::has_FPSupportEnhancements()) {
           // gpr -> fpr. Exploit z10 capability of direct transfer.
-          __ z_ldgr(dst.first()->as_FloatRegister(), src.first()->as_Register());
+          __ z_ldgr(safe_as_FloatRegister(dst.first()), src.first()->as_Register());
         } else {
           // gpr -> fpr. Use work space on stack to transfer data.
           Address stackaddr(Z_SP, workspace_offset);
           __ reg2mem_opt(src.first()->as_Register(), stackaddr);
-          __ mem2freg_opt(dst.first()->as_FloatRegister(), stackaddr);
+          __ mem2freg_opt(safe_as_FloatRegister(dst.first()), stackaddr);
         }
       }
     }
   } else {
     if (dst.first()->is_stack()) {
       // fpr -> stack
-      __ freg2mem_opt(src.first()->as_FloatRegister(),
+      __ freg2mem_opt(safe_as_FloatRegister(src.first()),
                       Address(Z_SP, reg2offset(dst.first())));
     } else {
       if (dst.first()->is_Register()) {
         if (VM_Version::has_FPSupportEnhancements()) {
           // fpr -> gpr. Exploit z10 capability of direct transfer.
-          __ z_lgdr(dst.first()->as_Register(), src.first()->as_FloatRegister());
+          __ z_lgdr(dst.first()->as_Register(), safe_as_FloatRegister(src.first()));
         } else {
           // fpr -> gpr. Use work space on stack to transfer data.
           Address stackaddr(Z_SP, workspace_offset);
 
-          __ freg2mem_opt(src.first()->as_FloatRegister(), stackaddr);
+          __ freg2mem_opt(safe_as_FloatRegister(src.first()), stackaddr);
           __ mem2reg_opt(dst.first()->as_Register(), stackaddr);
         }
       } else {
         // fpr -> fpr
         // In theory these overlap but the ordering is such that this is likely a nop.
-        __ move_freg_if_needed(dst.first()->as_FloatRegister(), T_DOUBLE,
-                               src.first()->as_FloatRegister(), T_DOUBLE);
+        __ move_freg_if_needed(safe_as_FloatRegister(dst.first()), T_DOUBLE,
+                               safe_as_FloatRegister(src.first()), T_DOUBLE);
       }
     }
   }
@@ -2542,14 +2539,16 @@ nmethod *SharedRuntime::generate_native_wrapper(MacroAssembler *masm,
       assert(!reg_destroyed[in_regs[jix].first()->as_Register()->encoding()], "ack!");
     } else {
       if (in_regs[jix].first()->is_FloatRegister()) {
-        assert(!freg_destroyed[in_regs[jix].first()->as_FloatRegister()->encoding()], "ack!");
+        FloatRegister f_in = safe_as_FloatRegister(in_regs[jix].first());
+        assert(!freg_destroyed[f_in->encoding()], "ack!");
       }
     }
     if (out_regs[cix].first()->is_Register()) {
       reg_destroyed[out_regs[cix].first()->as_Register()->encoding()] = true;
     } else {
       if (out_regs[cix].first()->is_FloatRegister()) {
-        freg_destroyed[out_regs[cix].first()->as_FloatRegister()->encoding()] = true;
+        FloatRegister f_out = safe_as_FloatRegister(out_regs[cix].first());
+        freg_destroyed[f_out->encoding()] = true;
       }
     }
 #endif // ASSERT
@@ -3025,12 +3024,13 @@ void SharedRuntime::gen_i2c_adapter(MacroAssembler *masm,
       continue;
     }
     if (r_1->is_FloatRegister()) {
+      FloatRegister f = safe_as_FloatRegister(r_1);
       if (!r_2->is_valid()) {
-        __ z_le(r_1->as_FloatRegister(), ld_offset, ld_ptr);
+        __ z_le(f, ld_offset, ld_ptr);
         ld_offset-=wordSize;
       } else {
         // Skip the unused interpreter slot.
-        __ z_ld(r_1->as_FloatRegister(), ld_offset - wordSize, ld_ptr);
+        __ z_ld(f, ld_offset - wordSize, ld_ptr);
         ld_offset -= 2 * wordSize;
       }
     } else {
@@ -3073,12 +3073,7 @@ void SharedRuntime::gen_i2c_adapter(MacroAssembler *masm,
 
   // Jump to the compiled code just as if compiled code was doing it.
   // load target address from method:
-  if (ValueTypePassFieldsAsArgs) {
-    fatal("implement function SharedRuntime::gen_i2c_adapter");
-    __ z_lg(Z_R1_scratch, Address(Z_method, Method::from_compiled_value_offset()));
-  } else {
-    __ z_lg(Z_R1_scratch, Address(Z_method, Method::from_compiled_offset()));
-  }
+  __ z_lg(Z_R1_scratch, Address(Z_method, Method::from_compiled_value_offset()));
 
   // Store method into thread->callee_target.
   // 6243940: We might end up in handle_wrong_method if
@@ -3155,7 +3150,6 @@ void SharedRuntime::generate_i2c2i_adapters(MacroAssembler* masm,
   entry_address[AdapterBlob::C2I_Value_RO] = __ pc();
 
   if (regs_cc != regs_cc_ro) {
-    __ unimplemented("C2I_Value_RO");
     // No class init barrier needed because method is guaranteed to be non-static
     gen_c2i_adapter(masm, sig_cc_ro, regs_cc_ro, /* requires_clinit_barrier = */ false, entry_address[AdapterBlob::C2I_No_Clinit_Check],
         skip_fixup, entry_address[AdapterBlob::I2C], oop_maps, frame_complete, frame_size_in_words, /* alloc_value_receiver = */ false);
@@ -3172,11 +3166,9 @@ void SharedRuntime::generate_i2c2i_adapters(MacroAssembler* masm,
   if (regs != regs_cc) {
     entry_address[AdapterBlob::C2I_Unverified_Value] = __ pc();
     Label value_entry_skip_fixup;
-    __ unimplemented("C2I_Unverified_Value");
     gen_inline_cache_check(masm, value_entry_skip_fixup);
 
     entry_address[AdapterBlob::C2I_Value] = __ pc();
-    __ unimplemented("C2I_Value2");
     gen_c2i_adapter(masm, sig, regs, /* requires_clinit_barrier = */ true, entry_address[AdapterBlob::C2I_No_Clinit_Check],
                     value_entry_skip_fixup, entry_address[AdapterBlob::I2C], oop_maps, frame_complete, frame_size_in_words, /* alloc_value_receiver = */ false);
   }
@@ -4361,13 +4353,287 @@ int SharedRuntime::java_return_convention(const BasicType *sig_bt, VMRegPair *re
 }
 
 BufferedValueTypeBlob* SharedRuntime::generate_buffered_value_type_adapter(const ValueKlass* vk) {
-  Unimplemented();
-  return nullptr;
+  CodeBuffer buffer("value types pack/unpack", 16 * K, 0);
+  if (buffer.blob() == nullptr) {
+    return nullptr;
+  }
+  short buffer_locs[20];
+  buffer.insts()->initialize_shared_locs((relocInfo*)buffer_locs,
+                                         sizeof(buffer_locs)/sizeof(relocInfo));
+
+  MacroAssembler* masm = new MacroAssembler(&buffer);
+
+  const Array<SigEntry>* sig_vk = vk->extended_sig();
+  const Array<VMRegPair>* regs  = vk->return_regs();
+
+  const Register Rresult = Z_ARG2;
+
+  NearLabel pack_body;
+
+  int pack_fields_jobject_off = __ offset();
+  // Preserve non-volatile registers that the handler uses as scratch. The
+  // handler is called from compiled code and must obey the C ABI.
+  __ push_frame(6 * BytesPerWord);
+  __ z_stg(Z_R10, 1 * BytesPerWord, Z_SP);
+  __ z_stg(Z_R11, 2 * BytesPerWord, Z_SP);
+  __ z_stg(Z_R13, 3 * BytesPerWord, Z_SP);
+  __ z_stg(Z_R14, 4 * BytesPerWord, Z_SP);
+  // Resolve pre-allocated buffer from JNI handle.
+  // We cannot do this in generate_call_stub() because it requires GC code to be initialized.
+  __ z_lg(Z_RET, Address(Rresult));
+  // G1's phantom-ref barrier (triggered when resolving jweak handles) requires:
+  //   - neither tmp is Z_R0, and
+  //   - at least one tmp is non-volatile (to save Rpre_val across the runtime call).
+  // Z_R13 (R13) is non-volatile and free here; Z_R1_scratch (R1) is the other scratch.
+  __ resolve_jobject(Z_RET, Z_R1_scratch, Z_R13);
+  __ z_stg(Z_RET, Address(Rresult));
+  __ z_bru(pack_body);
+
+  int pack_fields_off = __ offset();
+
+  __ push_frame(6 * BytesPerWord);
+  __ z_stg(Z_R10, 1 * BytesPerWord, Z_SP);
+  __ z_stg(Z_R11, 2 * BytesPerWord, Z_SP);
+  __ z_stg(Z_R13, 3 * BytesPerWord, Z_SP);
+  __ z_stg(Z_R14, 4 * BytesPerWord, Z_SP);
+
+  __ bind(pack_body);
+
+  int j = 1;
+  for (int i = 0; i < sig_vk->length(); i++) {
+    BasicType bt = sig_vk->at(i)._bt;
+    if (bt == T_METADATA) {
+      continue;
+    }
+    if (bt == T_VOID) {
+      if (sig_vk->at(i-1)._bt == T_LONG || sig_vk->at(i-1)._bt == T_DOUBLE) {
+        j++;
+      }
+      continue;
+    }
+    int off = sig_vk->at(i)._offset;
+    assert(off > 0, "offset in object should be positive");
+    VMRegPair pair = regs->at(j);
+    VMReg r_1 = pair.first();
+    Address to(Z_RET, off);
+    if (bt == T_FLOAT) {
+      FloatRegister f = safe_as_FloatRegister(r_1);
+      __ z_ste(f, to);
+    } else if (bt == T_DOUBLE) {
+      FloatRegister f = safe_as_FloatRegister(r_1);
+      __ z_std(f, to);
+    } else {
+      Register val = r_1->as_Register();
+      assert_different_registers(val, Z_R10, Z_R11, Z_R13);
+      if (is_reference_type(bt)) {
+        // store_heap_oop transitively calls oop_store_at which corrupts the
+        // address base.  Save Z_RET (buffer object) into Z_R13 first.
+        __ z_lgr(Z_R13, Z_RET);
+        Address to_with_r13(Z_R13, off);
+        __ store_heap_oop(val, to_with_r13, Z_R10, Z_R11, Z_R13,
+                          IN_HEAP | ACCESS_WRITE | IS_DEST_UNINITIALIZED);
+      } else {
+        __ store_sized_value(val, to, type2aelembytes(bt));
+      }
+    }
+    j++;
+  }
+  assert(j == regs->length(), "missed a field?");
+  if (vk->supports_nullable_layouts()) {
+    __ z_lghi(Z_R0_scratch, 1);
+    __ store_sized_value(Z_R0_scratch, Address(Z_RET, vk->null_marker_offset()), sizeof(jbyte));
+  }
+  __ z_lg(Z_R10, 1 * BytesPerWord, Z_SP);
+  __ z_lg(Z_R11, 2 * BytesPerWord, Z_SP);
+  __ z_lg(Z_R13, 3 * BytesPerWord, Z_SP);
+  __ z_lg(Z_R14, 4 * BytesPerWord, Z_SP);
+  __ pop_frame();
+  __ z_br(Z_R14);
+
+  int unpack_fields_off = __ offset();
+
+  NearLabel skip;
+  NearLabel not_null;
+  __ z_ltgr(Z_RET, Z_RET);
+  __ z_brne(not_null);
+
+  // Return value is null. Zero all registers because the runtime requires a canonical
+  // representation of a flat null.
+  j = 1;
+  for (int i = 0; i < sig_vk->length(); i++) {
+    BasicType bt = sig_vk->at(i)._bt;
+    if (bt == T_METADATA) {
+      continue;
+    }
+    if (bt == T_VOID) {
+      if (sig_vk->at(i-1)._bt == T_LONG || sig_vk->at(i-1)._bt == T_DOUBLE) {
+        j++;
+      }
+      continue;
+    }
+    VMRegPair pair = regs->at(j);
+    VMReg r_1 = pair.first();
+    if (r_1->is_FloatRegister()) {
+      FloatRegister f = safe_as_FloatRegister(r_1);
+      __ z_lzdr(f);
+    } else {
+      __ z_xgr(r_1->as_Register(), r_1->as_Register());
+    }
+    j++;
+  }
+  __ z_bru(skip);
+  __ bind(not_null);
+
+  j = 1;
+  for (int i = 0; i < sig_vk->length(); i++) {
+    BasicType bt = sig_vk->at(i)._bt;
+    if (bt == T_METADATA) {
+      continue;
+    }
+    if (bt == T_VOID) {
+      if (sig_vk->at(i-1)._bt == T_LONG || sig_vk->at(i-1)._bt == T_DOUBLE) {
+        j++;
+      }
+      continue;
+    }
+    int off = sig_vk->at(i)._offset;
+    assert(off > 0, "offset in object should be positive");
+    VMRegPair pair = regs->at(j);
+    VMReg r_1 = pair.first();
+    Address from(Z_RET, off);
+    if (bt == T_FLOAT) {
+      FloatRegister f = safe_as_FloatRegister(r_1);
+      __ z_le(f, from);
+    } else if (bt == T_DOUBLE) {
+      FloatRegister f = safe_as_FloatRegister(r_1);
+      __ z_ld(f, from);
+    } else if (bt == T_OBJECT || bt == T_ARRAY) {
+      assert_different_registers(Z_RET, r_1->as_Register());
+      __ load_heap_oop(r_1->as_Register(), from, Z_R1_scratch, Z_R0_scratch);
+    } else {
+      assert(is_java_primitive(bt), "unexpected basic type");
+      assert_different_registers(Z_RET, r_1->as_Register());
+      size_t size_in_bytes = type2aelembytes(bt);
+      __ load_sized_value(r_1->as_Register(), from, size_in_bytes, bt != T_CHAR && bt != T_BOOLEAN);
+    }
+    j++;
+  }
+  assert(j == regs->length(), "missed a field?");
+
+  __ bind(skip);
+  __ z_br(Z_R14);
+
+  return BufferedValueTypeBlob::create(&buffer, pack_fields_off, pack_fields_jobject_off, unpack_fields_off);
 }
 
 // Call here from the interpreter or compiled code to store returned
 // values to a newly allocated value type instance.
 RuntimeStub* SharedRuntime::generate_return_value_stub(address destination) {
-  Unimplemented();
-  return nullptr;
+  StubId id = StubId::shared_store_value_type_fields_to_buf_id;
+  const char* name = SharedRuntime::stub_name(id);
+
+  // We need to save all registers the calling convention may use so
+  // the runtime calls read or update those registers. This needs to
+  // be in sync with SharedRuntime::java_return_convention().
+  const int spill_base  = frame::z_abi_160_size;
+  const int arg1_off    = spill_base +  0;
+  const int arg2_off    = spill_base +  8;
+  const int arg3_off    = spill_base + 16;
+  const int arg4_off    = spill_base + 24;
+  const int arg5_off    = spill_base + 32;
+  const int farg1_off   = spill_base + 40;
+  const int farg2_off   = spill_base + 48;
+  const int farg3_off   = spill_base + 56;
+  const int farg4_off   = spill_base + 64;
+  const int spill_bytes = 72;
+
+  ResourceMark rm;
+  CodeBuffer buffer(name, 1000, 512);
+  MacroAssembler* masm = new MacroAssembler(&buffer);
+
+  const int frame_size_in_bytes = align_up(frame::z_abi_160_size + spill_bytes, 8);
+  const int frame_size_in_slots = frame_size_in_bytes / BytesPerInt;
+  const int frame_size_in_words = frame_size_in_bytes / wordSize;
+
+  OopMapSet* oop_maps = new OopMapSet();
+  OopMap* map = new OopMap(frame_size_in_slots, 0);
+
+  map->set_callee_saved(VMRegImpl::stack2reg(arg1_off  / BytesPerInt), Z_ARG1->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(arg2_off  / BytesPerInt), Z_ARG2->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(arg3_off  / BytesPerInt), Z_ARG3->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(arg4_off  / BytesPerInt), Z_ARG4->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(arg5_off  / BytesPerInt), Z_ARG5->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(farg1_off / BytesPerInt), Z_FARG1->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(farg2_off / BytesPerInt), Z_FARG2->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(farg3_off / BytesPerInt), Z_FARG3->as_VMReg());
+  map->set_callee_saved(VMRegImpl::stack2reg(farg4_off / BytesPerInt), Z_FARG4->as_VMReg());
+
+  address start = __ pc();
+
+  __ save_return_pc();
+  __ push_frame_abi160(spill_bytes);
+
+  __ z_stmg(Z_ARG1, Z_ARG5, arg1_off, Z_SP);
+  __ z_std(Z_FARG1, farg1_off, Z_SP);
+  __ z_std(Z_FARG2, farg2_off, Z_SP);
+  __ z_std(Z_FARG3, farg3_off, Z_SP);
+  __ z_std(Z_FARG4, farg4_off, Z_SP);
+
+  int frame_complete = __ offset();
+
+  NearLabel frame_pc;
+  __ bind(frame_pc);
+  int frame_pc_offset = __ offset();
+  __ z_larl(Z_R1_scratch, frame_pc);
+  __ set_last_Java_frame(Z_SP, Z_R1_scratch);
+
+  __ z_lgr(Z_ARG2, Z_ARG1);
+  __ z_lgr(Z_ARG1, Z_thread);
+
+  __ call_VM_leaf(destination, Z_ARG1, Z_ARG2);
+
+  // Set an oopmap for the call site. frame_pc must point at the call site
+  // because that is what is recorded as last_Java_pc.
+  oop_maps->add_gc_map((int)(frame_pc_offset - (start - masm->code()->insts_begin())), map);
+
+  // clear last_Java_sp
+  __ reset_last_Java_frame();
+
+  __ z_lmg(Z_ARG1, Z_ARG5, arg1_off, Z_SP);
+  __ z_ld (Z_FARG1, farg1_off, Z_SP);
+  __ z_ld (Z_FARG2, farg2_off, Z_SP);
+  __ z_ld (Z_FARG3, farg3_off, Z_SP);
+  __ z_ld (Z_FARG4, farg4_off, Z_SP);
+
+  // check for pending exceptions
+  NearLabel pending;
+  __ load_and_test_long(Z_R0_scratch, Address(Z_thread, Thread::pending_exception_offset()));
+  __ z_brne(pending);
+
+  // We just called SharedRuntime::store_value_type_fields_to_buf. Check if we still
+  // need to initialize the buffer and if so, call the value class specific pack handler.
+  NearLabel skip_pack;
+  __ get_vm_result_oop(Z_ARG1);
+  __ z_ltg(Z_R1_scratch, Address(Z_thread, JavaThread::vm_result_metadata_offset()));
+  __ clear_mem(Address(Z_thread, JavaThread::vm_result_metadata_offset()), sizeof(void*));
+  __ z_bre(skip_pack);
+  __ z_lg(Z_R1_scratch, Address(Z_R1_scratch, ValueKlass::adr_members_offset()));
+  __ z_lg(Z_R1_scratch, Address(Z_R1_scratch, ValueKlass::pack_handler_offset()));
+  __ z_basr(Z_R14, Z_R1_scratch);
+  __ z_fence();
+  __ bind(skip_pack);
+
+  __ pop_frame();
+  __ restore_return_pc();
+  __ z_br(Z_R14);
+
+  __ bind(pending);
+  __ pop_frame();
+  __ restore_return_pc();
+  __ load_const_optimized(Z_R1_scratch, StubRoutines::forward_exception_entry());
+  __ z_br(Z_R1_scratch);
+
+  RuntimeStub* stub = RuntimeStub::new_runtime_stub(name, &buffer, frame_complete,
+                                                     frame_size_in_words, oop_maps, false);
+  return stub;
 }

@@ -938,6 +938,12 @@ int MachCallDynamicJavaNode::ret_addr_offset() const {
 }
 
 int MachCallRuntimeNode::ret_addr_offset() const {
+  if (_entry_point == nullptr) {
+    // See CallLeafNoFPInDirect
+    return 6 // get_PC()  (LARL)
+      + 6 // save_return_pc() (STG)
+      + MacroAssembler::call_byregister_size();
+  }
   return 6 // get_PC()  (LARL)
     + 6 // save_return_pc() (STG)
     + MacroAssembler::call_far_patchable_ret_addr_offset();
@@ -963,6 +969,10 @@ int CallRuntimeDirectNode::compute_padding(int current_offset) const {
 }
 
 int CallLeafDirectNode::compute_padding(int current_offset) const {
+  return (12 - current_offset) & 2;
+}
+
+int CallLeafNoFPInDirectNode::compute_padding(int current_offset) const {
   return (12 - current_offset) & 2;
 }
 
@@ -1170,6 +1180,19 @@ void MachPrologNode::emit(C2_MacroAssembler *masm, PhaseRegAlloc *ra_) const {
   // 'out_preserve_stack_slots' declaration.
   __ push_frame((unsigned int)framesize/*includes JIT ABI*/);
 
+  if (C->needs_stack_repair()) {
+    // Store the total frame size at the stack-repair slot so that remove_frame()
+    // and repair_sender_sp() can find it.  Must be emitted BEFORE nmethod_entry_barrier
+    // so that the barrier offset from the entry point matches the offset emitted
+    // by MachVEPNode::emit() (which also calls verified_entry() → repair slot store
+    // → nmethod_entry_barrier).
+    // The repair slot is at SP + framesize - wordSize (see c2_MacroAssembler_s390.cpp).
+    int repair_slot_off = (int)framesize - wordSize;
+    __ load_const_optimized(Z_R1_scratch, (intptr_t)framesize);
+    __ z_stg(Z_R1_scratch, repair_slot_off, Z_SP);
+  }
+
+
   if (C->has_mach_constant_base_node()) {
     // NOTE: We set the table base offset here because users might be
     // emitted before MachConstantBaseNode.
@@ -1180,6 +1203,10 @@ void MachPrologNode::emit(C2_MacroAssembler *masm, PhaseRegAlloc *ra_) const {
   if (C->stub_function() == nullptr) {
     BarrierSetAssembler* bs = BarrierSet::barrier_set()->barrier_set_assembler();
     bs->nmethod_entry_barrier(masm);
+  }
+
+  if (!Compile::current()->output()->in_scratch_emit_size()) {
+    __ bind(*_verified_entry);
   }
 
   C->output()->set_frame_complete(__ offset());
@@ -1208,9 +1235,12 @@ void MachEpilogNode::emit(C2_MacroAssembler *masm, PhaseRegAlloc *ra_) const {
   // If this does safepoint polling, then do it here.
   bool need_polling = do_polling() && C->is_method_compilation();
 
-  // Pop frame, restore return_pc, and all stuff needed by interpreter.
+  // Pop frame and restore return_pc.  For methods with scalarized inline-type
+  // arguments (needs_stack_repair), the real frame size may be larger than the
+  // nominal initial_framesize because the non-scalarized entry point extended
+  // the stack.  remove_frame() reads the stack-repair slot to find the real size.
   int frame_size_in_bytes = Assembler::align((C->output()->frame_slots() << LogBytesPerInt), frame::alignment_in_bytes);
-  __ pop_frame_restore_retPC(frame_size_in_bytes);
+  __ remove_frame(frame_size_in_bytes, C->needs_stack_repair());
 
   if (StackReservedPages > 0 && C->has_reserved_stack_access()) {
     __ reserved_stack_check(Z_R14);
@@ -1628,6 +1658,24 @@ class CallStubImpl {
   }
 };
 
+// True if one operand of binary node n is a ConvI2L(LoadI) whose LoadI is
+// not control-dependent (i.e., not pinned). Commutative nodes like AddL
+// and MulL can be matched with the conversion on either input, so both
+// inputs must be checked. Accessing n->in(2)->in(1) unconditionally can
+// run past the end of a register operand node and crash the matcher.
+static inline bool has_unpinned_convI2L(const Node* n) {
+  for (uint i = 1; i < n->req(); i++) {
+    Node* op = n->in(i);
+    if (op != nullptr && op->Opcode() == Op_ConvI2L) {
+      Node* load = op->in(1);
+      if (load != nullptr && load->Opcode() == Op_LoadI && load->in(0) == nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 %} // end source_hpp section
 
 source %{
@@ -1635,13 +1683,39 @@ source %{
 #ifndef PRODUCT
 void MachVEPNode::format(PhaseRegAlloc* ra_, outputStream* st) const
 {
-  Unimplemented();
+  st->print_cr("MachVEPNode");
 }
 #endif
 
 void MachVEPNode::emit(C2_MacroAssembler *masm, PhaseRegAlloc* ra_) const
 {
-  Unimplemented();
+  if (!_verified) {
+    __ ic_check(CodeEntryAlignment);
+  } else {
+    if (ra_->C->stub_function() == nullptr) {
+      // Emit the entry barrier in a temporary frame before unpacking because
+      // it can deopt, which would require packing the scalarized args again.
+      __ verified_entry(ra_->C, 0);
+      BarrierSetAssembler* bs = BarrierSet::barrier_set()->barrier_set_assembler();
+      bs->nmethod_entry_barrier(masm);
+      int framesize = ra_->C->output()->frame_slots() << LogBytesPerInt;
+      __ remove_frame(framesize, false);
+    }
+    // Unpack inline type args passed as oop and then jump to
+    // the verified entry point (skipping the unverified entry).
+    int sp_inc = __ unpack_value_args(ra_->C, _receiver_only);
+    // Emit code for verified entry and save increment for stack repair on return
+    __ verified_entry(ra_->C, sp_inc);
+    if (Compile::current()->output()->in_scratch_emit_size()) {
+      // Emit 4 bytes of nops to match the size of z_bru without using unbound labels.
+      __ z_nop(); __ z_nop();
+    } else {
+      __ z_bru(*_verified_entry);
+    }
+  }
+  if (ra_->C->stub_function() == nullptr) {
+    __ align(CodeEntryAlignment);
+  }
 }
 
 #if !defined(PRODUCT)
@@ -4194,6 +4268,9 @@ instruct loadB(iRegI dst, memory mem) %{
 // Load Byte (8bit signed)
 instruct loadB2L(iRegL dst, memory mem) %{
   match(Set dst (ConvI2L (LoadB mem)));
+  // Reject pinned (control-dependent) loads: the load is an operand subtree
+  // inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(n->in(1)->in(0) == nullptr);
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "LGB     $dst, $mem\t # sign-extend byte to long" %}
@@ -4216,6 +4293,9 @@ instruct loadUB(iRegI dst, memory mem) %{
 // Load Unsigned Byte (8bit UNsigned) into a Long Register.
 instruct loadUB2L(iRegL dst, memory mem) %{
   match(Set dst (ConvI2L (LoadUB mem)));
+  // Reject pinned (control-dependent) loads: the load is an operand subtree
+  // inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(n->in(1)->in(0) == nullptr);
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "LLGC    $dst,$mem\t # zero-extend byte to long" %}
@@ -4240,6 +4320,9 @@ instruct loadS(iRegI dst, memory mem) %{
 // Load Short (16bit signed)
 instruct loadS2L(iRegL dst, memory mem) %{
   match(Set dst (ConvI2L (LoadS mem)));
+  // Reject pinned (control-dependent) loads: the load is an operand subtree
+  // inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(n->in(1)->in(0) == nullptr);
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "LGH     $dst,$mem\t # sign-extend short to long" %}
@@ -4262,6 +4345,9 @@ instruct loadUS(iRegI dst, memory mem) %{
 // Load Unsigned Short/Char (16bit UNsigned) into a Long Register.
 instruct loadUS2L(iRegL dst, memory mem) %{
   match(Set dst (ConvI2L (LoadUS mem)));
+  // Reject pinned (control-dependent) loads: the load is an operand subtree
+  // inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(n->in(1)->in(0) == nullptr);
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "LLGH    $dst,$mem\t # zero-extend short to long" %}
@@ -4286,6 +4372,9 @@ instruct loadI(iRegI dst, memory mem) %{
 // Load and convert to long.
 instruct loadI2L(iRegL dst, memory mem) %{
   match(Set dst (ConvI2L (LoadI mem)));
+  // Reject pinned (control-dependent) loads: the LoadI is an operand subtree
+  // inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(n->in(1)->in(0) == nullptr);
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "LGF     $dst,$mem\t #" %}
@@ -4297,6 +4386,9 @@ instruct loadI2L(iRegL dst, memory mem) %{
 // Load Unsigned Integer into a Long Register
 instruct loadUI2L(iRegL dst, memory mem, immL_FFFFFFFF mask) %{
   match(Set dst (AndL (ConvI2L (LoadI mem)) mask));
+  // Reject pinned (control-dependent) loads: the LoadI is an operand subtree
+  // inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(n->in(1)->in(1)->in(0) == nullptr);
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "LLGF    $dst,$mem\t # zero-extend int to long" %}
@@ -6200,6 +6292,9 @@ instruct addL_reg_imm16_RISC(iRegL dst, iRegL src, immL16 con, flagsReg cr) %{
 instruct addL_Reg_memI(iRegL dst, memory src, flagsReg cr)%{
   match(Set dst (AddL dst (ConvI2L (LoadI src))));
   effect(KILL cr);
+  // Reject pinned (control-dependent) loads: the LoadI is an operand
+  // subtree inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(has_unpinned_convI2L(n));
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "AGF     $dst, $src\t # long/int" %}
@@ -6506,6 +6601,9 @@ instruct subL_reg_regI_CISC(iRegL dst, iRegI src, flagsReg cr) %{
 instruct subL_Reg_memI(iRegL dst, memory src, flagsReg cr)%{
   match(Set dst (SubL dst (ConvI2L (LoadI src))));
   effect(KILL cr);
+  // Reject pinned (control-dependent) loads: the LoadI is an operand
+  // subtree inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(has_unpinned_convI2L(n));
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "SGF     $dst, $src\t # long/int" %}
@@ -6618,6 +6716,9 @@ instruct mulL_reg_imm32(iRegL dst, immL32 con) %{
 
 instruct mulL_Reg_memI(iRegL dst, memory src)%{
   match(Set dst (MulL dst (ConvI2L (LoadI src))));
+  // Reject pinned (control-dependent) loads: the LoadI is an operand
+  // subtree inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(has_unpinned_convI2L(n));
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "MSGF    $dst, $src\t # long" %}
@@ -8382,6 +8483,9 @@ instruct convI2L_reg_zex(iRegL dst, iRegI src, immL_32bits mask) %{
 // Zero-extend convert int to long.
 instruct convI2L_mem_zex(iRegL dst, memory src, immL_32bits mask) %{
   match(Set dst (AndL (ConvI2L (LoadI src)) mask));
+  // Reject pinned (control-dependent) loads: the LoadI is an operand subtree
+  // inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(n->in(1)->in(1)->in(0) == nullptr);
   // Uses load_const_optmized, so size can vary.
   // TODO: s390 port size(VARIABLE_SIZE);
   format %{ "LLGF    $dst, $src \t # zero-extend int to long" %}
@@ -8777,6 +8881,9 @@ instruct compL_reg_mem(iRegL dst, memory src, flagsReg cr)%{
 
 instruct compL_reg_memI(iRegL dst, memory src, flagsReg cr)%{
   match(Set cr (CmpL dst (ConvI2L (LoadI src))));
+  // Reject pinned (control-dependent) loads: the LoadI is an operand
+  // subtree inside ReduceOper which asserts s->_leaf->in(0) == nullptr.
+  predicate(has_unpinned_convI2L(n));
   ins_cost(MEMORY_REF_COST);
   size(Z_DISP3_SIZE);
   format %{ "CGF     $dst, $src\t # long/int" %}
@@ -10064,7 +10171,30 @@ instruct CallLeafDirect(method meth) %{
 %}
 
 // Call runtime without safepoint - same as CallLeaf
+// entry point is null, target holds the address to call
+instruct CallLeafNoFPInDirect(iRegP target) %{
+  predicate(n->as_Call()->entry_point() == nullptr);
+  match(CallLeafNoFP target);
+  ins_cost(CALL_COST);
+  format %{ "CALL,runtime leaf nofp indirect $target" %}
+  ins_encode %{
+    unsigned int start_off = __ offset();
+    __ get_PC(Z_R14, ret_addr_offset());
+    __ save_return_pc();
+    assert(__ offset() - start_off == 12, "bad prelude len: %d", __ offset() - start_off);
+    __ call_c($target$$Register);
+    assert(__ offset() - start_off == (uint)ret_addr_offset(),
+           "CallLeafNoFPInDirect return offset mismatch: emitted %d bytes, ret_addr_offset()=%d",
+           __ offset() - start_off, ret_addr_offset());
+    __ post_call_nop();
+  %}
+  ins_pipe(pipe_class_dummy);
+  ins_alignment(2);
+%}
+
+// Call runtime without safepoint - same as CallLeaf
 instruct CallLeafNoFPDirect(method meth) %{
+  predicate(n->as_Call()->entry_point() != nullptr);
   match(CallLeafNoFP);
   effect(USE meth);
   ins_cost(CALL_COST);

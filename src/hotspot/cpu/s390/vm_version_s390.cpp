@@ -328,15 +328,6 @@ void VM_Version::initialize() {
   if (FLAG_IS_DEFAULT(UseUnalignedAccesses)) {
     FLAG_SET_DEFAULT(UseUnalignedAccesses, true);
   }
-
-  if (ValueTypePassFieldsAsArgs) {
-    warning("ValueTypePassFieldsAsArgs not supported on this CPU.");
-    FLAG_SET_DEFAULT(ValueTypePassFieldsAsArgs, false);
-  }
-  if (ValueTypeReturnedAsFields) {
-    warning("ValueTypeReturnedAsFields not supported on this CPU.");
-    FLAG_SET_DEFAULT(ValueTypeReturnedAsFields, false);
-  }
 }
 
 

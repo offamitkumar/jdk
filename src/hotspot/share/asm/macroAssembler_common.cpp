@@ -119,15 +119,42 @@ int MacroAssembler::unpack_value_args(Compile* C, bool receiver_only) {
   VMRegPair* regs_cc = NEW_RESOURCE_ARRAY(VMRegPair, sig->length());
   int args_on_stack_cc = SharedRuntime::java_calling_convention(sig_bt, regs_cc, args_passed_cc);
 
-  // Check if we need to extend the stack for unpacking
+  // Check if we need to extend the stack for unpacking. On s390, an
+  // extension is also needed when the incoming (non-scalarized) arguments
+  // contain stack slots: unpack_value_helper uses R10 as a temporary base
+  // when reading fields through a stack-passed value argument, and saves it
+  // in the extension area.
   int sp_inc = 0;
-  if (args_on_stack_cc > args_on_stack) {
-    sp_inc = extend_stack_for_value_args(args_on_stack_cc);
+#ifdef S390
+  bool needs_extension = (args_on_stack_cc > args_on_stack || args_on_stack > 0);
+  if (needs_extension) {
+    sp_inc = extend_stack_for_value_args(MAX2(args_on_stack_cc, args_on_stack));
+    // The extension area becomes the top of the method frame. Its ABI slots
+    // hold the caller SP and return PC, exactly like a normal frame ABI.
+    z_stg(Z_R14, _z_common_abi(return_pc), Z_SP);
   }
+#else
+  if (args_on_stack_cc > args_on_stack) {
+    sp_inc = extend_stack_for_value_args(MAX2(args_on_stack_cc, args_on_stack));
+  }
+#endif
+#ifdef S390
+  if (sp_inc > 0) {
+    // [SP] holds the original caller SP, [SP + wordSize] the return PC and
+    // the remaining extension slots hold the scalarized arguments. The last
+    // extension word is reserved for the shuffle spill register.
+    z_stg(Z_R10, sp_inc - wordSize, Z_SP);
+  }
+#endif
   shuffle_value_args(false, receiver_only, sig,
                      args_passed, args_on_stack, regs,           // from
                      args_passed_cc, args_on_stack_cc, regs_cc,  // to
                      sp_inc, noreg);
+#ifdef S390
+  if (sp_inc > 0) {
+    z_lg(Z_R10, sp_inc - wordSize, Z_SP);
+  }
+#endif
   return sp_inc;
 }
 #endif // COMPILER2

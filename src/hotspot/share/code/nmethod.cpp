@@ -709,6 +709,22 @@ void nmethod::preserve_callee_argument_oops(frame fr, const RegisterMap *reg_map
       has_receiver = call.has_receiver();
       has_appendix = call.has_appendix();
       signature    = call.signature();
+
+      // The call site might not have an attached method yet (for example while
+      // executing the resolution stub). In that case, recover the resolved
+      // callee from the constant pool so that a scalarized C2 call site is
+      // still scanned with the extended signature.
+      if (is_compiled_by_c2() && call.is_valid()) {
+        constantPoolHandle cp(Thread::current(), ssd.method()->constants());
+        Method* callee_from_cp = ConstantPool::method_at_if_loaded(cp, call.index());
+        if (callee_from_cp != nullptr && callee_from_cp->has_scalarized_args()) {
+          const GrowableArray<SigEntry>* sig = callee_from_cp->adapter()->get_sig_cc();
+          assert(sig != nullptr, "sig should never be null");
+          TempNewSymbol tmp_sig = SigEntry::create_symbol(sig);
+          fr.oops_compiled_arguments_do(tmp_sig, false, false, reg_map, f);
+          return;
+        }
+      }
     }
 
     fr.oops_compiled_arguments_do(signature, has_receiver, has_appendix, reg_map, f);
@@ -736,6 +752,14 @@ Method* nmethod::attached_method(address call_instr) {
 }
 
 Method* nmethod::attached_method_before_pc(address pc) {
+#ifdef S390
+  // On s390 the post-call NOP is part of the call sequence and the frame PC
+  // can point at either its start or its end depending on the call form.
+  if (!NativeCall::is_call_before(pc) &&
+      nativePostCallNop_at(pc - NativePostCallNop::instruction_size) != nullptr) {
+    pc -= NativePostCallNop::instruction_size;
+  }
+#endif
   if (NativeCall::is_call_before(pc)) {
     NativeCall* ncall = nativeCall_before(pc);
     return attached_method(ncall->instruction_address());

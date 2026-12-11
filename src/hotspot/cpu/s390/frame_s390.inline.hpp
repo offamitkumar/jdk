@@ -416,14 +416,15 @@ inline frame frame::sender_raw(RegisterMap* map) const {
 
 inline frame frame::sender_for_compiled_frame(RegisterMap *map) const {
   assert(map != nullptr, "map must be set");
-  assert(!_cb->is_nmethod() || !_cb->as_nmethod()->needs_stack_repair(), "unsupported");
 
   nmethod* nm = _cb->as_nmethod_or_null();
-  if (nm != nullptr && nm->method()->has_scalarized_args()) {
-    Unimplemented();
-  }
 
   intptr_t* sender_sp = this->sender_sp();
+  // Repair the sender SP if this nmethod used the non-scalarized entry and
+  // extended the stack to unpack inline type arguments.
+  if (nm != nullptr && nm->needs_stack_repair()) {
+    sender_sp = repair_sender_sp(sender_sp, nullptr);
+  }
   address   sender_pc = this->sender_pc();
 
   // Now adjust the map.
@@ -432,13 +433,20 @@ inline frame frame::sender_for_compiled_frame(RegisterMap *map) const {
 
     // For C1, the runtime stub might not have oop maps, so set this flag
     // outside of update_register_map.
+    bool c1_buffering = false;
 #ifdef COMPILER1
-    DEBUG_ONLY(nmethod* nm = _cb->as_nmethod_or_null());
-    assert(nm == nullptr || !nm->is_compiled_by_c1() || !nm->method()->has_scalarized_args() ||
-           pc() >= nm->verified_value_entry_point(), "unsupported");
+    nmethod* nm = _cb->as_nmethod_or_null();
+    if (nm != nullptr && nm->is_compiled_by_c1() && nm->method()->has_scalarized_args() &&
+        pc() < nm->verified_value_entry_point()) {
+      // The VEP and VIEP(RO) of C1-compiled methods call buffer_value_args_xxx
+      // before doing any argument shuffling, so we need to scan the oops
+      // as the caller passes them.
+      c1_buffering = true;
+    }
 #endif
-    if (!_cb->is_nmethod()) { // compiled frames do not use callee-saved registers
-      map->set_include_argument_oops(_cb->caller_must_gc_arguments(map->thread()));
+    if (!_cb->is_nmethod() || c1_buffering) { // compiled frames do not use callee-saved registers
+      bool caller_args = _cb->caller_must_gc_arguments(map->thread()) || c1_buffering;
+      map->set_include_argument_oops(caller_args);
       if (oop_map() != nullptr) {
         _oop_map->update_register_map(this, map);
       }

@@ -27,6 +27,7 @@
 #include "asm/assembler.inline.hpp"
 #include "opto/c2_MacroAssembler.hpp"
 #include "opto/intrinsicnode.hpp"
+#include "opto/output.hpp"
 #include "runtime/stubRoutines.hpp"
 
 #define BLOCK_COMMENT(str) block_comment(str)
@@ -1336,3 +1337,60 @@ unsigned int C2_MacroAssembler::string_indexof_char(Register result, Register ha
   return offset() - block_start;
 }
 
+void C2_MacroAssembler::verified_entry(Compile* C, int sp_inc) {
+  size_t framesize = C->output()->frame_size_in_bytes();
+  size_t bangsize  = C->output()->bang_size_in_bytes();
+
+  if (C->clinit_barrier_on_entry()) {
+    assert(!C->method()->holder()->is_not_initialized(), "initialization should have been started");
+
+    Label L_skip_barrier;
+    Register klass = Z_R1_scratch;
+
+    AddressLiteral md = constant_metadata_address(C->method()->holder()->constant_encoding());
+    load_const_optimized(klass, md.value());
+    clinit_barrier(klass, Z_thread, &L_skip_barrier /*L_fast_path*/);
+
+    load_const_optimized(klass, SharedRuntime::get_handle_wrong_method_stub());
+    z_br(klass);
+
+    bind(L_skip_barrier);
+  }
+
+  if (C->output()->need_stack_bang(bangsize)) {
+    generate_stack_overflow_check(bangsize);
+  }
+
+  if (sp_inc == 0) {
+    // With an extended stack, the caller's return PC is still at the original
+    // caller SP and is found by remove_frame().
+    save_return_pc();
+  }
+  push_frame((unsigned int)framesize);
+
+  if (C->needs_stack_repair()) {
+    // Save the total frame size (including any stack extension for scalarized args) at
+    // SP + initial_framesize - wordSize.  This is the word immediately below the caller's
+    // back-chain and the highest usable word inside this frame.  The C2 register allocator
+    // always reserves a fixed slot here (fixed_slots = orig_pc_word + repair_word), so the
+    // slot is always present regardless of frame size.
+    //
+    // Frame layout after push_frame(framesize + sp_inc):
+    //   method_SP + 0                          : back-chain → extension SP (or caller SP)
+    //   method_SP + 8                          : return_pc (saved by save_return_pc)
+    //   ...
+    //   method_SP + framesize - 16             : orig_pc slot (deopt)
+    //   method_SP + framesize - 8              : stack-repair slot  ← stored here
+    //   method_SP + framesize + sp_inc + 0     : caller's back-chain
+    //   method_SP + framesize + sp_inc + 8     : caller's return_pc
+    assert((sp_inc & (StackAlignmentInBytes - 1)) == 0, "sp_inc must be aligned");
+    int repair_slot_off = (int)framesize - wordSize;
+    load_const_optimized(Z_R1_scratch, (intptr_t)(framesize + sp_inc));
+    z_stg(Z_R1_scratch, repair_slot_off, Z_SP);
+  }
+
+  if (C->has_mach_constant_base_node()) {
+    ConstantTable& constant_table = C->output()->constant_table();
+    constant_table.set_table_base_offset(constant_table.calculate_table_base_offset());
+  }
+}

@@ -2924,8 +2924,13 @@ void CompiledEntrySignature::compute_calling_conventions(bool link_time) {
     int arg_num = 0;
     if (!_method->is_static()) {
       // We shouldn't scalarize 'this' in a value class constructor
-      if (holder->is_value_klass() && ValueKlass::cast(holder)->can_be_passed_as_fields() &&
-          !_method->is_object_constructor() && (link_time || _method->is_scalarized_arg(arg_num))) {
+#ifdef S390
+      bool scalarize_receiver = false;
+#else
+      bool scalarize_receiver = holder->is_value_klass() && ValueKlass::cast(holder)->can_be_passed_as_fields() &&
+          !_method->is_object_constructor() && (link_time || _method->is_scalarized_arg(arg_num));
+#endif
+      if (scalarize_receiver) {
         _sig_cc->appendAll(ValueKlass::cast(holder)->extended_sig());
         _sig_cc->insert_before(1, SigEntry(T_OBJECT, 0, nullptr, false, true)); // buffer argument
         has_scalarized = true;
@@ -3811,16 +3816,17 @@ VMRegPair *SharedRuntime::find_callee_arguments(Symbol* sig, bool has_receiver, 
   // we must add that in to get "true" stack offsets.
 
   if (comp_args_on_stack) {
+    const int stack_bias = out_preserve_stack_slots();
     for (int i = 0; i < cnt; i++) {
       VMReg reg1 = regs[i].first();
       if (reg1->is_stack()) {
         // Yuck
-        reg1 = reg1->bias(out_preserve_stack_slots());
+        reg1 = reg1->bias(stack_bias);
       }
       VMReg reg2 = regs[i].second();
       if (reg2->is_stack()) {
         // Yuck
-        reg2 = reg2->bias(out_preserve_stack_slots());
+        reg2 = reg2->bias(stack_bias);
       }
       regs[i].set_pair(reg2, reg1);
     }
@@ -4114,8 +4120,7 @@ oop SharedRuntime::allocate_value_types_impl(JavaThread* current, methodHandle c
     assert(reg_pos < (uint)arg_size, "");
     VMRegPair reg_pair = reg_pairs[reg_pos];
     oop* buffer = callerFrame.oopmapreg_to_oop_location(reg_pair.first(), &reg_map2);
-    guarantee(buffer != nullptr, "bad register save location");
-    instanceHandle h_buffer(THREAD, (instanceOop)*buffer);
+    instanceHandle h_buffer(THREAD, buffer != nullptr ? (instanceOop)*buffer : (instanceOop)nullptr);
     ValueKlass* vk = ValueKlass::cast(holder);
     if (h_buffer.not_null()) {
       assert(h_buffer->klass() == vk, "buffer not of expected class");
@@ -4153,8 +4158,10 @@ oop SharedRuntime::allocate_value_types_impl(JavaThread* current, methodHandle c
       assert(reg_pos < (uint)arg_size, "out of bound register?");
       VMRegPair reg_pair = reg_pairs[reg_pos];
       oop* buffer = callerFrame.oopmapreg_to_oop_location(reg_pair.first(), &reg_map2);
-      guarantee(buffer != nullptr, "bad register save location");
-      instanceHandle h_buffer(THREAD, (instanceOop)*buffer);
+      // Some callers (notably C1 scalarized entries) do not have an oopmap
+      // entry for a null scalarized buffer argument. Treat an unknown location
+      // as a null buffer and let the caller allocate one.
+      instanceHandle h_buffer(THREAD, buffer != nullptr ? (instanceOop)*buffer : (instanceOop)nullptr);
       ValueKlass* vk = ss.as_value_klass(holder);
       assert(vk != nullptr, "Unexpected klass");
       if (h_buffer.not_null()) {

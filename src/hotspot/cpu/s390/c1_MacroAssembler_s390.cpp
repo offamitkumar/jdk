@@ -57,10 +57,8 @@ void C1_MacroAssembler::build_frame_helper(int frame_size_in_bytes, int sp_offse
   if (reset_orig_pc) {
     // Zero orig_pc slot so that deoptimisation during arg buffering is
     // detected correctly.
-    //
-    // TODO (s390x): validate sp_offset_for_orig_pc against the s390x frame
-    // layout (z_abi_160 + compiler frame) once the feature is enabled.
-    ShouldNotCallThis(); // poison: remove once validated on s390x
+    assert(sp_offset_for_orig_pc >= frame::z_common_abi_size, "sp_offset_for_orig_pc is in ABI area");
+    assert(sp_offset_for_orig_pc < frame_size_in_bytes, "sp_offset_for_orig_pc is out of frame bounds");
     z_mvghi(sp_offset_for_orig_pc, Z_SP, 0);
   }
 }
@@ -89,16 +87,11 @@ void C1_MacroAssembler::verified_entry(bool breakAtEntry) {
 
 // Scalarized entry point: buffers value-type arguments, shuffles them into
 // the normal ABI layout, then falls through into the verified entry.
-//
-// NOTE: the entire body is guarded by ShouldNotCallThis() because
-// ValueTypePassFieldsAsArgs is forced off for s390x
 int C1_MacroAssembler::scalarized_entry(const CompiledEntrySignature* ces, int frame_size_in_bytes, int bang_size_in_bytes,
                                         int sp_offset_for_orig_pc, Label& verified_value_entry_label, bool is_value_ro_entry) {
   assert(ValueTypePassFieldsAsArgs, "sanity");
   // Make sure there is enough stack space for this method's activation.
   assert(bang_size_in_bytes >= frame_size_in_bytes, "stack bang size incorrect");
-  ShouldNotCallThis(); // poison: remove once validated on s390x
-  untested("scalarized_entry s390x");
 
   generate_stack_overflow_check(bang_size_in_bytes);
 
@@ -122,9 +115,15 @@ int C1_MacroAssembler::scalarized_entry(const CompiledEntrySignature* ces, int f
   BarrierSetAssembler* bs = BarrierSet::barrier_set()->barrier_set_assembler();
   bs->nmethod_entry_barrier(this);
 
+  // The runtime result is returned in Z_R2, which is also the first scalarized
+  // argument register. Preserve the original argument across the call in a
+  // callee-saved register; the runtime stub restores all registers except R2.
+  z_lgr(Z_R10, Z_R2);
+
   // Z_R13 is the method register expected by c1_buffer_value_args (see
   // c1_Runtime1_s390.cpp, StubId::c1_buffer_value_args_id handler).
   load_const(Z_R13, constant_metadata_address(ces->method()));
+  align_call_far_patchable(pc());
   if (is_value_ro_entry) {
     call_c_opt(Runtime1::entry_for(StubId::c1_buffer_value_args_no_receiver_id));
   } else {
@@ -132,20 +131,60 @@ int C1_MacroAssembler::scalarized_entry(const CompiledEntrySignature* ces, int f
   }
   int rt_call_offset = offset();
 
-  // Remove the temp frame.
-  // pop_frame() restores Z_SP from the saved callers_sp slot; then we
-  // restore the return address that save_return_pc() had stored.
+  // Remove the temp frame and restore the caller's return PC. It is also
+  // restored after the shuffle because pack_value_helper can clobber Z_R14
+  // through a GC barrier runtime call.
   pop_frame();
   restore_return_pc();
 
+
   assert(args_on_stack <= args_on_stack_cc, "Sanity check");
 
-  // Z_R2 holds the buffered value array returned by buffer_inline_args[_no_receiver].
+  // Z_R2 holds the buffered value array returned by buffer_value_args[_no_receiver].
+  // Z_R2 is also the first argument register (Z_ARG1).  shuffle_value_args
+  // will overwrite Z_R2 as an argument destination for the very first argument,
+  // destroying val_array mid-loop and causing a null dereference in
+  // pack_value_helper.  Move the pointer to a callee-saved non-argument
+  // register (Z_R11) before the shuffle.
+  // On x86 rax is used; rax is not an argument register so it is safe there.
   z_lgr(Z_R11, Z_R2);
+  z_lgr(Z_R2, Z_R10);
+
+  // pack_value_helper uses Z_R7 (Z_esp) and Z_R12 (Z_locals) as scratch
+  // registers.  These are interpreter-live nonvolatile registers: the calling
+  // interpreter frame expects them to be preserved across the C1 call.  At
+  // this point the real C1 frame has NOT yet been built, so there is no
+  // C1-generated save/restore in place for them.
+  //
+  // Spill them into the two words immediately below Z_SP.  The stack at
+  // this point is the c2i-extended frame:
+  //   [Z_SP + 0)             callers_sp  (ABI, live)
+  //   [Z_SP + 8)             return_pc   (ABI, live – just restored above)
+  //   [Z_SP + 16 .. +16+N)   scalarized argument slots (N words)
+  //
+  // Using Z_SP-relative negative offsets (-8, -16) does NOT move Z_SP, so
+  // pack_value_helper / unpack_value_helper address stack argument slots
+  // with the unchanged formula:
+  //   Z_SP + frame::z_common_abi_size + reg2stack*slot_size
+  // No adjustment is needed in the helpers and no change to sp_inc.
+  // shuffle_value_args does not safepoint, so no GC can observe the
+  // temporarily uninitialised words below Z_SP.
+  z_stg(Z_R7,  Address(Z_SP, -1 * (int)BytesPerWord));   // save Z_esp
+  z_stg(Z_R12, Address(Z_SP, -2 * (int)BytesPerWord));   // save Z_locals
+
   shuffle_value_args(true, is_value_ro_entry, sig_cc,
-                     args_passed_cc, args_on_stack_cc, regs_cc, // from
-                     args_passed,    args_on_stack,    regs,    // to
-                     0, Z_R11);
+                      args_passed_cc, args_on_stack_cc, regs_cc, // from
+                      args_passed,    args_on_stack,    regs,    // to
+                      0, Z_R11);
+
+  z_lg(Z_R7,  Address(Z_SP, -1 * (int)BytesPerWord));   // restore Z_esp
+  z_lg(Z_R12, Address(Z_SP, -2 * (int)BytesPerWord));   // restore Z_locals
+
+  // pack_value_helper may expand a GC barrier or call into the runtime and
+  // clobber the volatile link register. Restore the caller's return PC from
+  // the slot saved by build_frame_helper() before the shuffle.
+  restore_return_pc();
+
 
   // Build the real frame.  The jump below skips the stack-bang and frame-setup
   // in verified_value_entry (which uses a different real_frame_size).

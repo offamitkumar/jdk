@@ -40,6 +40,7 @@
 #include "oops/accessDecorators.hpp"
 #include "oops/compressedKlass.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
+#include "oops/valueKlass.hpp"
 #include "oops/klass.inline.hpp"
 #include "oops/methodData.hpp"
 #include "oops/resolvedFieldEntry.hpp"
@@ -2183,6 +2184,36 @@ void MacroAssembler::pop_frame() {
   BLOCK_COMMENT("pop_frame {");
   Assembler::z_lg(Z_SP, _z_abi(callers_sp), Z_SP);
   BLOCK_COMMENT("} pop_frame");
+}
+
+void MacroAssembler::remove_frame(int initial_framesize, bool needs_stack_repair) {
+  if (needs_stack_repair) {
+    // The frame may have been extended by a scalarized-entry unpacker.
+    // The real total frame size (initial_framesize + sp_inc) was stored by
+    // C2_MacroAssembler::verified_entry at:
+    //   method_SP + initial_framesize - wordSize
+    //
+    // Frame layout (method_SP = SP at method entry):
+    //   method_SP + 0                          : back-chain → extension SP (or caller SP)
+    //   method_SP + 8                          : return_pc (saved by save_return_pc)
+    //   ...
+    //   method_SP + initial_framesize - 16     : orig_pc slot (deopt)
+    //   method_SP + initial_framesize - 8      : stack-repair slot  (stores real_frame_size)
+    //   method_SP + real_frame_size + 0        : caller's back-chain
+    //   method_SP + real_frame_size + 8        : caller's return_pc
+    //
+    // Read the real (possibly extended) frame size from the stack-repair slot.
+    int repair_slot_off = initial_framesize - wordSize;
+    z_lg(Z_R1_scratch, repair_slot_off, Z_SP);
+    // The return PC is stored at the top of the nominal frame (which is also
+    // the extension's return-PC slot when the stack was extended).
+    z_lg(Z_R14, Address(Z_SP, initial_framesize + _z_common_abi(return_pc)));
+    // Pop the whole frame (including any extension) by adding the real size to SP.
+    z_agr(Z_SP, Z_R1_scratch);
+  } else {
+    // Normal case: use the known initial frame size.
+    pop_frame_restore_retPC(initial_framesize);
+  }
 }
 
 // Pop current C frame and restore return PC register (Z_R14).
@@ -4507,7 +4538,7 @@ void MacroAssembler::access_store_at(BasicType type, DecoratorSet decorators,
                                      const Address& addr, Register val,
                                      Register tmp1, Register tmp2, Register tmp3) {
   assert((decorators & ~(AS_RAW | IN_HEAP | IN_NATIVE | IS_ARRAY | IS_NOT_NULL |
-                         ON_UNKNOWN_OOP_REF)) == 0, "unsupported decorator");
+                         ON_UNKNOWN_OOP_REF | ACCESS_WRITE | IS_DEST_UNINITIALIZED)) == 0, "unsupported decorator");
   BarrierSetAssembler* bs = BarrierSet::barrier_set()->barrier_set_assembler();
   decorators = AccessInternal::decorator_fixup(decorators, type);
   bool as_raw = (decorators & AS_RAW) != 0;
@@ -7149,36 +7180,425 @@ void MacroAssembler::profile_receiver_type(Register recv, Register mdp, int mdp_
   add2mem_64(Address(offset), DataLayout::counter_increment, r0_tmp);
 }
 
-// Unimplemented methods for value types.
 int MacroAssembler::store_value_type_fields_to_buf(ciValueKlass* vk, bool from_interpreter) {
-   Unimplemented();
-   return 0;
+  assert(ValueTypeReturnedAsFields, "Value types should never be returned as fields");
+  // A value type might be returned. If fields are in registers we
+  // need to allocate a value type instance and initialize it with
+  // the value of the fields.
+  Label skip;
+  // We only need a new buffered inline type if a new one is not returned
+  z_tmll(Z_RET, 1);
+  z_braz(skip);
+  int call_offset = -1;
+
+  // The following code is similar to allocation code in TemplateTable::_new but has some slight differences,
+  // e.g. object size is always not zero, sometimes it's constant; storing klass ptr after
+  // allocating is not necessary if vk != nullptr, etc.
+  Label slow_case;
+  // 1. Try to allocate a new buffered inline instance either from TLAB or eden space
+  // Be careful not to clobber R2-R6 (inline type return fields),
+  // or interpreter-live nonvolatile registers: Z_thread(R8), Z_fp(R9),
+  // Z_esp(R7), Z_locals(R12), Z_bcp(R13).
+  const Register tmp1     = Z_R10;      // Z_tmp_1: nonvolatile, free as temp
+  const Register klass    = Z_R11;      // Z_tmp_2: nonvolatile, free as temp
+  const Register r0_saved = Z_R1_scratch; // volatile scratch; save Z_RET tagged klass
+  z_lgr(r0_saved, Z_RET); // save Z_RET for slow_case since tlab_allocate may corrupt it when allocation failed
+  if (vk != nullptr) {
+    // Called from C1, where the return type is statically known.
+    load_const_optimized(klass, (intptr_t)vk->get_ValueKlass());
+    jint lh = vk->layout_helper();
+    assert(lh != Klass::_lh_neutral_value, "inline class in return type must have been resolved");
+    if (UseTLAB && !Klass::layout_helper_needs_slow_path(lh)) {
+      tlab_allocate(Z_RET, noreg, lh, tmp1, slow_case);
+    } else {
+      z_brul(slow_case);
+    }
+  } else {
+    // Call from interpreter. Z_RET contains ((the InlineKlass* of the return type) | 0x01)
+    z_lgr(klass, Z_RET);
+    z_aghi(klass, -1);
+    if (UseTLAB) {
+      z_llgf(tmp1, Address(klass, Klass::layout_helper_offset()));
+      z_tmll(tmp1, Klass::_lh_instance_slow_path_bit);
+      z_brc(bcondNotAllZero, slow_case);
+      // Use Z_R0_scratch as TLAB end register (t1) so r0_saved is not clobbered.
+      tlab_allocate(Z_RET, tmp1, 0, Z_R0_scratch, slow_case);
+    } else {
+      z_brul(slow_case);
+    }
+  }
+  if (UseTLAB) {
+    // 2. Initialize buffered inline instance header
+    Register buffer_obj = Z_RET;
+    if (UseCompactObjectHeaders) {
+      z_lg(tmp1, Address(klass, Klass::prototype_header_offset()));
+      z_stg(tmp1, Address(buffer_obj, oopDesc::mark_offset_in_bytes()));
+    } else {
+      load_const_optimized(tmp1, (intx)markWord::value_type_prototype().value());
+      z_stg(tmp1, Address(buffer_obj, oopDesc::mark_offset_in_bytes()));
+      store_klass_gap(noreg, buffer_obj);
+      if (vk == nullptr) {
+        // store_klass corrupts klass, so save it for later use (interpreter case only).
+        z_lgr(r0_saved, klass);
+      }
+      store_klass(klass, buffer_obj, tmp1);
+      if (vk == nullptr) {
+        z_lgr(klass, r0_saved);
+      }
+    }
+    // 3. Initialize its fields with an inline class specific handler
+    if (vk != nullptr) {
+      call_c(vk->pack_handler()); // no need for call info as this will not safepoint.
+    } else {
+      z_lg(tmp1, Address(klass, ValueKlass::adr_members_offset()));
+      z_lg(tmp1, Address(tmp1, ValueKlass::pack_handler_offset()));
+      z_basr(Z_R14, tmp1);
+    }
+    z_brul(skip);
+  }
+  bind(slow_case);
+  // We failed to allocate a new inline type, fall back to a runtime
+  // call. Some oop field may be live in some registers but we can't
+  // tell. That runtime call will take care of preserving them
+  // across a GC if there's one.
+  z_lgr(Z_RET, r0_saved);
+
+  if (from_interpreter) {
+    super_call_VM_leaf(SharedRuntime::store_value_type_fields_to_buf_entry());
+  } else {
+    call_c(SharedRuntime::store_value_type_fields_to_buf_entry());
+    call_offset = offset();
+  }
+
+  bind(skip);
+  return call_offset;
 }
 
 bool MacroAssembler::move_helper(VMReg from, VMReg to, BasicType bt, RegState reg_state[]) {
-  assert(ValueTypePassFieldsAsArgs, "Must be");
-  Unimplemented();
+  assert(from->is_valid() && to->is_valid(), "source and destination must be valid");
+  if (reg_state[to->value()] == reg_written) {
+    return true; // Already written
+  }
+  if (from != to && bt != T_VOID) {
+    if (reg_state[to->value()] == reg_readonly) {
+      return false; // Not yet writable
+    }
+    const int abi_bias = frame::z_common_abi_size;
+    if (from->is_reg()) {
+      if (to->is_reg()) {
+        if (from->is_FloatRegister()) {
+          FloatRegister from_f = ::as_FloatRegister((from->value() - ConcreteRegisterImpl::max_gpr) / FloatRegister::max_slots_per_register);
+          FloatRegister to_f   = ::as_FloatRegister((to->value() - ConcreteRegisterImpl::max_gpr) / FloatRegister::max_slots_per_register);
+          if (bt == T_DOUBLE) {
+            z_ldr(to_f, from_f);
+          } else {
+            assert(bt == T_FLOAT, "must be float");
+            z_ler(to_f, from_f);
+          }
+        } else {
+          z_lgr(to->as_Register(), from->as_Register());
+        }
+      } else {
+        int st_off = to->reg2stack() * VMRegImpl::stack_slot_size + abi_bias;
+        Address to_addr = Address(Z_SP, st_off);
+        if (from->is_FloatRegister()) {
+          FloatRegister from_f = ::as_FloatRegister((from->value() - ConcreteRegisterImpl::max_gpr) / FloatRegister::max_slots_per_register);
+          if (bt == T_DOUBLE) {
+            z_std(from_f, to_addr);
+          } else {
+            assert(bt == T_FLOAT, "must be float");
+            z_ste(from_f, to_addr);
+          }
+        } else {
+          z_stg(from->as_Register(), to_addr);
+        }
+      }
+    } else {
+      Address from_addr = Address(Z_SP, from->reg2stack() * VMRegImpl::stack_slot_size + abi_bias);
+      if (to->is_reg()) {
+        if (to->is_FloatRegister()) {
+          FloatRegister to_f = ::as_FloatRegister((to->value() - ConcreteRegisterImpl::max_gpr) / FloatRegister::max_slots_per_register);
+          if (bt == T_DOUBLE) {
+            z_ld(to_f, from_addr);
+          } else {
+            assert(bt == T_FLOAT, "must be float");
+            z_le(to_f, from_addr);
+          }
+        } else {
+          z_lg(to->as_Register(), from_addr);
+        }
+      } else {
+        int st_off = to->reg2stack() * VMRegImpl::stack_slot_size + abi_bias;
+        z_lg(Z_R1_scratch, from_addr);
+        z_stg(Z_R1_scratch, Address(Z_SP, st_off));
+      }
+    }
+  }
+  // Update register states
+  reg_state[from->value()] = reg_writable;
+  reg_state[to->value()] = reg_written;
+  return true;
 }
 
 bool MacroAssembler::unpack_value_helper(const GrowableArray<SigEntry>* sig, int& sig_index,
-                            VMReg from, int& from_index, VMRegPair* to, int to_count, int& to_index,
-                            RegState reg_state[]) {
+                                          VMReg from, int& from_index, VMRegPair* to, int to_count, int& to_index,
+                                          RegState reg_state[]) {
   assert(ValueTypePassFieldsAsArgs, "Must be");
-  Unimplemented();
+  assert(sig->at(sig_index)._bt == T_VOID, "should be at end delimiter");
+
+  assert(from->is_valid(), "source must be valid");
+  bool progress = false;
+#ifdef ASSERT
+  const int start_offset = offset();
+#endif
+
+  NearLabel L_null, L_notNull;
+  // Z_R0 cannot be used as an address base. For a stack source, use Z_R1 as
+  // the base and Z_R10 as an additional scratch register (saved by
+  // unpack_value_args around the shuffle).
+  Register tmp1 = Z_R0_scratch;
+  Register tmp2 = from->is_stack() ? Z_R10 : Z_R1_scratch;
+  Register fromReg = noreg;
+  ScalarizedValueArgsStream stream(sig, sig_index, to, to_count, to_index, true);
+  bool done = true;
+  bool mark_done = true;
+  VMReg toReg;
+  BasicType bt;
+  bool null_check = false;
+  VMReg nullCheckReg;
+  while (stream.next(nullCheckReg, bt)) {
+    if (sig->at(stream.sig_index())._offset == -1) {
+      null_check = true;
+      break;
+    }
+  }
+  stream.reset(sig_index, to_index);
+  while (stream.next(toReg, bt)) {
+    assert(toReg->is_valid(), "destination must be valid");
+    int idx = (int)toReg->value();
+    if (reg_state[idx] == reg_readonly) {
+      if (idx != from->value()) {
+        mark_done = false;
+      }
+      done = false;
+      continue;
+    } else if (reg_state[idx] == reg_written) {
+      continue;
+    }
+    assert(reg_state[idx] == reg_writable, "must be writable");
+    reg_state[idx] = reg_written;
+    progress = true;
+
+    if (fromReg == noreg) {
+      if (from->is_reg()) {
+        fromReg = from->as_Register();
+      } else {
+        int st_off = from->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+        z_lg(Z_R1_scratch, Address(Z_SP, st_off));
+        fromReg = Z_R1_scratch;
+      }
+      if (null_check) {
+        compare64_and_branch(fromReg, (intptr_t)0, Assembler::bcondEqual, L_null);
+      }
+    }
+    int off = sig->at(stream.sig_index())._offset;
+    if (off == -1) {
+      assert(null_check, "Missing null check");
+      if (toReg->is_stack()) {
+        int st_off = toReg->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+        z_mvi(Address(Z_SP, st_off), 1);
+      } else {
+        z_lghi(toReg->as_Register(), 1);
+      }
+      continue;
+    }
+    if (sig->at(stream.sig_index())._vt_oop) {
+      if (toReg->is_stack()) {
+        int st_off = toReg->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+        z_stg(fromReg, Address(Z_SP, st_off));
+      } else {
+        z_lgr(toReg->as_Register(), fromReg);
+      }
+      continue;
+    }
+    assert(off > 0, "offset in object should be positive");
+    Address fromAddr = Address(fromReg, off);
+    if (!toReg->is_FloatRegister()) {
+      Register dst = toReg->is_stack() ? tmp2 : toReg->as_Register();
+      if (is_reference_type(bt)) {
+        load_heap_oop(dst, fromAddr, tmp1, tmp2);
+      } else {
+        bool is_signed = (bt != T_CHAR) && (bt != T_BOOLEAN);
+        load_sized_value(dst, fromAddr, type2aelembytes(bt), is_signed);
+      }
+      if (toReg->is_stack()) {
+        int st_off = toReg->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+        z_stg(dst, Address(Z_SP, st_off));
+      }
+    } else {
+      FloatRegister dst_f = ::as_FloatRegister((toReg->value() - ConcreteRegisterImpl::max_gpr) / FloatRegister::max_slots_per_register);
+      if (bt == T_DOUBLE) {
+        z_ld(dst_f, fromAddr);
+      } else {
+        assert(bt == T_FLOAT, "must be float");
+        z_le(dst_f, fromAddr);
+      }
+    }
+  }
+  if (null_check) {
+    if (progress && done) {
+      z_bru(L_notNull);
+      bind(L_null);
+      stream.reset(sig_index, to_index);
+      while (stream.next(toReg, bt)) {
+        if (toReg->is_stack()) {
+          int st_off = toReg->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+          z_mvghi(Address(Z_SP, st_off), 0);
+        } else if (toReg->is_FloatRegister()) {
+          FloatRegister dst_f = ::as_FloatRegister((toReg->value() - ConcreteRegisterImpl::max_gpr) / FloatRegister::max_slots_per_register);
+          z_lzdr(dst_f);
+        } else {
+          z_xgr(toReg->as_Register(), toReg->as_Register());
+        }
+      }
+      bind(L_notNull);
+    } else {
+      bind(L_null);
+    }
+  }
+
+  sig_index = stream.sig_index();
+  to_index = stream.regs_index();
+
+  if (mark_done && reg_state[from->value()] != reg_written) {
+    reg_state[from->value()] = reg_writable;
+  }
+  from_index--;
+  assert(progress || (start_offset == offset()), "should not emit code");
+  return done;
 }
 
 bool MacroAssembler::pack_value_helper(const GrowableArray<SigEntry>* sig, int& sig_index, int vtarg_index,
-                          VMRegPair* from, int from_count, int& from_index, VMReg to,
-                          RegState reg_state[], Register val_array) {
+                                        VMRegPair* from, int from_count, int& from_index, VMReg to,
+                                        RegState reg_state[], Register val_array) {
   assert(ValueTypePassFieldsAsArgs, "Must be");
-  Unimplemented();
+  assert(sig->at(sig_index)._bt == T_METADATA, "should be at delimiter");
+  assert(to->is_valid(), "destination must be valid");
+
+  if (reg_state[to->value()] == reg_written) {
+    skip_unpacked_fields(sig, sig_index, from, from_count, from_index);
+    return true; // Already written
+  }
+
+  Register val_obj_tmp = Z_R12;
+  Register from_reg_tmp = Z_R10;
+  Register tmp1 = Z_R0_scratch;
+  Register tmp2 = Z_R1_scratch;
+  Register tmp3 = Z_R7;
+  Register val_obj = to->is_stack() ? val_obj_tmp : to->as_Register();
+
+  assert_different_registers(val_obj_tmp, from_reg_tmp, tmp1, tmp2, tmp3, val_array);
+
+  if (reg_state[to->value()] == reg_readonly) {
+    if (!is_reg_in_unpacked_fields(sig, sig_index, to, from, from_count, from_index)) {
+      skip_unpacked_fields(sig, sig_index, from, from_count, from_index);
+      return false; // Not yet writable
+    }
+    val_obj = val_obj_tmp;
+  }
+
+  ScalarizedValueArgsStream stream(sig, sig_index, from, from_count, from_index);
+  VMReg fromReg;
+  BasicType bt;
+  NearLabel L_null;
+  while (stream.next(fromReg, bt)) {
+    assert(fromReg->is_valid(), "source must be valid");
+    reg_state[fromReg->value()] = reg_writable;
+
+    int off = sig->at(stream.sig_index())._offset;
+    if (off == -1) {
+      NearLabel L_notNull;
+      if (fromReg->is_stack()) {
+        int ld_off = fromReg->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+        z_cli(Address(Z_SP, ld_off), 1);
+      } else {
+        z_tmll(fromReg->as_Register(), 1);
+      }
+      z_brc(Assembler::bcondNotZero, L_notNull);
+      z_xgr(val_obj, val_obj);
+      z_bru(L_null);
+      bind(L_notNull);
+      continue;
+    }
+    if (sig->at(stream.sig_index())._vt_oop) {
+      if (fromReg->is_stack()) {
+        int ld_off = fromReg->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+        z_lg(val_obj, Address(Z_SP, ld_off));
+      } else {
+        z_lgr(val_obj, fromReg->as_Register());
+      }
+      compare64_and_branch(val_obj, (intptr_t)0, Assembler::bcondNotEqual, L_null);
+      int index = arrayOopDesc::base_offset_in_bytes(T_OBJECT) + vtarg_index * type2aelembytes(T_OBJECT);
+      load_heap_oop(val_obj, Address(val_array, index), tmp1, tmp2);
+      continue;
+    }
+
+    assert(off > 0, "offset in object should be positive");
+    size_t size_in_bytes = is_java_primitive(bt) ? type2aelembytes(bt) : wordSize;
+
+    Address dst(val_obj, off);
+    if (!fromReg->is_FloatRegister()) {
+      Register src;
+      if (fromReg->is_stack()) {
+        src = from_reg_tmp;
+        int ld_off = fromReg->reg2stack() * VMRegImpl::stack_slot_size + frame::z_common_abi_size;
+        load_sized_value(src, Address(Z_SP, ld_off), size_in_bytes, /* is_signed */ false);
+      } else {
+        src = fromReg->as_Register();
+      }
+      assert_different_registers(dst.base(), src, tmp1, tmp2, tmp3, val_array);
+      if (is_reference_type(bt)) {
+        z_lgr(tmp3, val_obj);
+        Address dst_with_tmp3(tmp3, off);
+        store_heap_oop(src, dst_with_tmp3, tmp2, tmp1, tmp3, IN_HEAP | ACCESS_WRITE | IS_DEST_UNINITIALIZED);
+      } else {
+        store_sized_value(src, dst, size_in_bytes);
+      }
+    } else {
+      FloatRegister src_f = ::as_FloatRegister((fromReg->value() - ConcreteRegisterImpl::max_gpr) / FloatRegister::max_slots_per_register);
+      if (bt == T_DOUBLE) {
+        z_std(src_f, dst);
+      } else {
+        assert(bt == T_FLOAT, "must be float");
+        z_ste(src_f, dst);
+      }
+    }
+  }
+  bind(L_null);
+  sig_index = stream.sig_index();
+  from_index = stream.regs_index();
+
+  assert(reg_state[to->value()] == reg_writable, "must have already been read");
+  bool success = move_helper(val_obj->as_VMReg(), to, T_OBJECT, reg_state);
+  assert(success, "to register must be writable");
+  return true;
 }
 
 int MacroAssembler::extend_stack_for_value_args(int args_on_stack) {
   assert(ValueTypePassFieldsAsArgs, "Must be");
-  Unimplemented();
+  int sp_inc = args_on_stack * VMRegImpl::stack_slot_size;
+  sp_inc = align_up(sp_inc, frame::alignment_in_bytes);
+  // Two ABI slots plus one scratch slot for the shuffle spill register.
+  sp_inc += 3 * VMRegImpl::stack_slot_size;
+  sp_inc = align_up(sp_inc, frame::alignment_in_bytes);
+  assert(sp_inc > 0, "sanity");
+
+  z_lgr(Z_R1_scratch, Z_SP);
+  resize_frame(-sp_inc, Z_R0_scratch);
+  z_stg(Z_R1_scratch, 0, Z_SP);
+  return sp_inc;
 }
 
 VMReg MacroAssembler::spill_reg_for(VMReg reg) {
-  Unimplemented();
+  return reg->is_FloatRegister() ? Z_fscratch_1->as_VMReg() : Z_R1_scratch->as_VMReg();
 }
