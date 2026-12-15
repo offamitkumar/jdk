@@ -1497,7 +1497,7 @@ const int ObjectAlignmentInBytes = 8;
                                                                             \
   product_pd(size_t, InitialCodeCacheSize,                                  \
           "Initial code cache size (in bytes)")                             \
-          constraint(VMPageSizeConstraintFunc, AtParse)                     \
+          constraint(CodeCacheSizeConstraintFunc, AtParse)                  \
                                                                             \
   develop_pd(size_t, CodeCacheMinimumUseSpace,                              \
           "Minimum code cache size (in bytes) required to start VM.")       \
@@ -1508,7 +1508,7 @@ const int ObjectAlignmentInBytes = 8;
                                                                             \
   product_pd(size_t, ReservedCodeCacheSize,                                 \
           "Reserved code cache size (in bytes) - maximum code cache size")  \
-          constraint(VMPageSizeConstraintFunc, AtParse)                     \
+          constraint(CodeCacheSizeConstraintFunc, AtParse)                  \
                                                                             \
   product_pd(size_t, NonProfiledCodeHeapSize,                               \
           "Size of code heap with non-profiled methods (in bytes)")         \
@@ -1520,7 +1520,7 @@ const int ObjectAlignmentInBytes = 8;
                                                                             \
   product_pd(size_t, NonNMethodCodeHeapSize,                                \
           "Size of code heap with non-nmethods (in bytes)")                 \
-          constraint(VMPageSizeConstraintFunc, AtParse)                     \
+          constraint(CodeCacheSizeConstraintFunc, AtParse)                  \
                                                                             \
   product(size_t, HotCodeHeapSize, 0, EXPERIMENTAL,                         \
           "Size of code heap with predicted hot methods (in bytes)")        \

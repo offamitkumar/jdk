@@ -110,6 +110,24 @@ JVMFlag::Error ContendedPaddingWidthConstraintFunc(int value, bool verbose) {
 
 JVMFlag::Error VMPageSizeConstraintFunc(size_t value, bool verbose) {
   size_t min = os::vm_page_size();
+  if (value < min) {
+    JVMFlag::printError(verbose,
+                        "%s %s=%zu is outside the allowed range [ %zu"
+                        " ... %zu ]\n",
+                        JVMFlagLimit::last_checked_flag()->type_string(),
+                        JVMFlagLimit::last_checked_flag()->name(),
+                        value, min, SIZE_MAX);
+    return JVMFlag::VIOLATES_CONSTRAINT;
+  }
+
+  return JVMFlag::SUCCESS;
+}
+
+// Code cache sizes must be at least a page and must not exceed the platform
+// code cache limit. The upper bound is aligned down so that rounding up to a
+// page boundary in CodeCache::initialize() cannot exceed the limit.
+JVMFlag::Error CodeCacheSizeConstraintFunc(size_t value, bool verbose) {
+  size_t min = os::vm_page_size();
   size_t max = align_down(CODE_CACHE_SIZE_LIMIT, min);
   if (value < min || value > max) {
     JVMFlag::printError(verbose,
@@ -124,26 +142,14 @@ JVMFlag::Error VMPageSizeConstraintFunc(size_t value, bool verbose) {
   return JVMFlag::SUCCESS;
 }
 
-// For code heap size flags where 0 means heap disabled, set internally by
-// FLAG_SET_ERGO. Non-zero values must be page aligned and must not exceed
-// the platform code cache limit.
+// For optional code heap size flags where 0 means the heap is disabled. This
+// is set internally by FLAG_SET_ERGO (e.g. when SegmentedCodeCache is off).
+// Non-zero values must be at least one page and within the code cache limit.
 JVMFlag::Error CodeHeapSizeConstraintFunc(size_t value, bool verbose) {
   if (value == 0) {
     return JVMFlag::SUCCESS;
   }
-  size_t min = os::vm_page_size();
-  size_t max = align_down(CODE_CACHE_SIZE_LIMIT, min);
-  if (value < min || value > max) {
-    JVMFlag::printError(verbose,
-                        "%s %s=%zu is outside the allowed range [ %zu"
-                        " ... %zu ]\n",
-                        JVMFlagLimit::last_checked_flag()->type_string(),
-                        JVMFlagLimit::last_checked_flag()->name(),
-                        value, min, max);
-    return JVMFlag::VIOLATES_CONSTRAINT;
-  }
-
-  return JVMFlag::SUCCESS;
+  return CodeCacheSizeConstraintFunc(value, verbose);
 }
 
 // CodeCacheExpansionSize is an expansion increment, not a heap capacity.

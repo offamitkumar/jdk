@@ -379,9 +379,15 @@ void JVMFlagAccess::print_range(outputStream* st, const JVMFlag* flag) {
     if (limit != nullptr) {
       void* func = limit->constraint_func();
 
-      // Special cases where range limits are defined by an os:: function calls
+      // Special cases where range limits are defined by os:: function calls
       // and cannot be initialized at compile time with constexpr.
-      if (func == (void*)VMPageSizeConstraintFunc || func == (void*)CodeHeapSizeConstraintFunc) {
+      if (func == (void*)VMPageSizeConstraintFunc) {
+        size_t min = os::vm_page_size();
+        size_t max = SIZE_MAX;
+
+        JVMTypedFlagLimit<size_t> tmp(0, min, max);
+        access_impl(flag)->print_range(st, &tmp);
+      } else if (func == (void*)CodeCacheSizeConstraintFunc || func == (void*)CodeHeapSizeConstraintFunc) {
         size_t min = os::vm_page_size();
         size_t max = align_down(CODE_CACHE_SIZE_LIMIT, min);
 
