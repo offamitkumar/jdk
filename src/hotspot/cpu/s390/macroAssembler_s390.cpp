@@ -27,6 +27,7 @@
 #include "asm/codeBuffer.hpp"
 #include "asm/macroAssembler.inline.hpp"
 #include "ci/ciValueKlass.hpp"
+#include "cds/cdsConfig.hpp"
 #include "code/aotCodeCache.hpp"
 #include "code/compiledIC.hpp"
 #include "compiler/disassembler.hpp"
@@ -1682,7 +1683,16 @@ void MacroAssembler::branch_optimized(Assembler::branch_condition cond, address 
   } else if (RelAddr::is_in_range_of_RelAddr32(branch_addr, branch_origin)) {
     z_brcl(cond, branch_addr);
   } else {
-    load_const_optimized(Z_R1, branch_addr);  // CC must not get killed by load_const_optimized.
+#if INCLUDE_CDS
+    if (CDSConfig::is_dumping_aot_code()) {
+      // The target may be in code that moves when restored from the AOT
+      // code cache. Record a relocation instead of embedding the address.
+      load_const(Z_R1, AddressLiteral(branch_addr, runtime_call_Relocation::spec()));
+    } else
+#endif
+    {
+      load_const_optimized(Z_R1, branch_addr);  // CC must not get killed by load_const_optimized.
+    }
     z_bcr(cond, Z_R1);
   }
 }
@@ -2852,7 +2862,7 @@ void MacroAssembler::reserved_stack_check(Register return_pc) {
   pop_frame();
   restore_return_pc();
 
-  load_const_optimized(Z_R1, SharedRuntime::throw_delayed_StackOverflowError_entry());
+  load_const(Z_R1, AddressLiteral(SharedRuntime::throw_delayed_StackOverflowError_entry(), runtime_call_Relocation::spec()));
   // Don't use call() or z_basr(), they will invalidate Z_R14 which contains the return pc.
   z_br(Z_R1);
 
@@ -3031,7 +3041,14 @@ unsigned int MacroAssembler::call_ic_miss_handler(Label& ICM, int trapMarker, in
   unsigned int   labelOffset = offset();
   AddressLiteral icmiss(SharedRuntime::get_ic_miss_stub());
 
-  load_const_optimized(scratch, icmiss);
+#if INCLUDE_CDS
+  if (CDSConfig::is_dumping_aot_code()) {
+    load_const(scratch, AddressLiteral((address)icmiss.value(), runtime_call_Relocation::spec()));
+  } else
+#endif
+  {
+    load_const_optimized(scratch, icmiss);
+  }
   z_br(scratch);
 
   // Fill unused space.
@@ -6244,8 +6261,9 @@ void MacroAssembler::verify_oop(Register oop, const char* msg) {
   }
 
   BLOCK_COMMENT("verify_oop {");
-  // 5 GPRs (Z_R1-Z_R5) + 8 FPRs (Z_F0-Z_F7) + 1 word for CC save (z_mvi writes 1 byte)
-  unsigned int nbytes_save = (5 + 8 + 1) * BytesPerWord;
+  // Z_R0 + Z_R1-Z_R6 + 8 FPRs (Z_F0-Z_F7) + 1 word for CC save
+  // (z_mvi writes 1 byte).
+  unsigned int nbytes_save = (5 + 8 + 1 + 1 + 1) * BytesPerWord;
   address entry_addr = StubRoutines::verify_oop_subroutine_entry_address();
 
   save_return_pc();
@@ -6255,14 +6273,30 @@ void MacroAssembler::verify_oop(Register oop, const char* msg) {
   z_stg(Z_R0, _z_abi(callers_sp), Z_SP);
 
   save_volatile_regs(Z_SP, frame::z_abi_160_size, true, true);
+  // save_volatile_regs only covers Z_R1-Z_R5. Z_R0 is scratch but may be
+  // live in code using ZGC barriers, and Z_R6 is Z_ARG5.
+  z_stg(Z_R0, frame::z_abi_160_size + (5 + 8 + 1) * BytesPerWord, Z_SP);
+  z_stg(Z_R6, frame::z_abi_160_size + (5 + 8 + 1 + 1) * BytesPerWord, Z_SP);
 
   lgr_if_needed(Z_ARG2, oop);
-  load_const_optimized(Z_ARG1, (address)msg);
-  load_const_optimized(Z_R1, entry_addr);
+#if INCLUDE_CDS
+  if (CDSConfig::is_dumping_aot_cache()) {
+    // The original message string lives in libjvm and is not part of the
+    // AOT address table. Do not embed it in cached code.
+    load_const_optimized(Z_ARG1, (intptr_t)0);
+    load_const(Z_R1, ExternalAddress(entry_addr));
+  } else
+#endif
+  {
+    load_const_optimized(Z_ARG1, (address)msg);
+    load_const_optimized(Z_R1, entry_addr);
+  }
   z_lg(Z_R1, 0, Z_R1);
   call_c(Z_R1);
 
   restore_volatile_regs(Z_SP, frame::z_abi_160_size, true, true);
+  z_lg(Z_R0, frame::z_abi_160_size + (5 + 8 + 1) * BytesPerWord, Z_SP);
+  z_lg(Z_R6, frame::z_abi_160_size + (5 + 8 + 1 + 1) * BytesPerWord, Z_SP);
   pop_frame();
   restore_return_pc();
 
@@ -6277,20 +6311,34 @@ void MacroAssembler::verify_oop_addr(Address addr, const char* msg) {
   }
 
   BLOCK_COMMENT("verify_oop {");
-  unsigned int nbytes_save = (5 + 8) * BytesPerWord;
+  unsigned int nbytes_save = (5 + 8 + 1 + 1 + 1) * BytesPerWord;
   address entry_addr = StubRoutines::verify_oop_subroutine_entry_address();
 
   save_return_pc();
   unsigned int frame_size = push_frame_abi160(nbytes_save); // kills Z_R0
   save_volatile_regs(Z_SP, frame::z_abi_160_size, true, false);
+  z_stg(Z_R0, frame::z_abi_160_size + (5 + 8) * BytesPerWord, Z_SP);
+  z_stg(Z_R6, frame::z_abi_160_size + (5 + 8 + 1) * BytesPerWord, Z_SP);
 
   z_lg(Z_ARG2, addr.plus_disp(frame_size));
-  load_const_optimized(Z_ARG1, (address)msg);
-  load_const_optimized(Z_R1, entry_addr);
+#if INCLUDE_CDS
+  if (CDSConfig::is_dumping_aot_cache()) {
+    // The original message string lives in libjvm and is not part of the
+    // AOT address table. Do not embed it in cached code.
+    load_const_optimized(Z_ARG1, (intptr_t)0);
+    load_const(Z_R1, ExternalAddress(entry_addr));
+  } else
+#endif
+  {
+    load_const_optimized(Z_ARG1, (address)msg);
+    load_const_optimized(Z_R1, entry_addr);
+  }
   z_lg(Z_R1, 0, Z_R1);
   call_c(Z_R1);
 
   restore_volatile_regs(Z_SP, frame::z_abi_160_size, true, false);
+  z_lg(Z_R0, frame::z_abi_160_size + (5 + 8) * BytesPerWord, Z_SP);
+  z_lg(Z_R6, frame::z_abi_160_size + (5 + 8 + 1) * BytesPerWord, Z_SP);
   pop_frame();
   restore_return_pc();
 

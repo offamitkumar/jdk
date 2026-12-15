@@ -22,6 +22,7 @@
  * questions.
  */
 
+#include "code/aotCodeCache.hpp"
 #include "opto/c2_MacroAssembler.hpp"
 #include "opto/c2_CodeStubs.hpp"
 #include "runtime/sharedRuntime.hpp"
@@ -50,7 +51,14 @@ void C2SafepointPollStub::emit(C2_MacroAssembler& masm) {
   __ z_agfi(Z_R1_scratch, _safepoint_offset - current_offset);
   __ z_stg(Z_R1_scratch, Address(Z_thread, JavaThread::saved_exception_pc_offset()));
 
-  __ load_const_optimized(Z_R1_scratch, (intptr_t)stub);
+#if INCLUDE_CDS
+  if (CDSConfig::is_dumping_aot_cache()) {
+    __ load_const(Z_R1_scratch, AddressLiteral((address)stub, runtime_call_Relocation::spec()));
+  } else
+#endif
+  {
+    __ load_const_optimized(Z_R1_scratch, (intptr_t)stub);
+  }
   __ z_br(Z_R1_scratch);
 }
 

@@ -23,6 +23,7 @@
  *
  */
 
+#include "code/aotCodeCache.hpp"
 #include "asm/macroAssembler.inline.hpp"
 #include "c1/c1_Defs.hpp"
 #include "c1/c1_MacroAssembler.hpp"
@@ -93,12 +94,26 @@ int StubAssembler::call_RT(Register oop_result1, Register metadata_result, addre
       // Pop the stub frame.
       pop_frame();
       restore_return_pc();
-      load_const_optimized(Z_R1, StubRoutines::forward_exception_entry());
+#if INCLUDE_CDS
+      if (CDSConfig::is_dumping_aot_cache()) {
+        load_const(Z_R1, AddressLiteral(StubRoutines::forward_exception_entry(), runtime_call_Relocation::spec()));
+      } else
+#endif
+      {
+        load_const_optimized(Z_R1, StubRoutines::forward_exception_entry());
+      }
       z_br(Z_R1);
     } else if (_stub_id == (int)StubId::c1_forward_exception_id) {
       should_not_reach_here();
     } else {
-      load_const_optimized(Z_R1, Runtime1::entry_for (StubId::c1_forward_exception_id));
+#if INCLUDE_CDS
+      if (CDSConfig::is_dumping_aot_cache()) {
+        load_const(Z_R1, AddressLiteral(Runtime1::entry_for(StubId::c1_forward_exception_id), runtime_call_Relocation::spec()));
+      } else
+#endif
+      {
+        load_const_optimized(Z_R1, Runtime1::entry_for(StubId::c1_forward_exception_id));
+      }
       z_br(Z_R1);
     }
 
@@ -329,8 +344,15 @@ OopMapSet* Runtime1::generate_patching(StubAssembler* sasm, address target) {
   // Return to the deoptimization handler entry for unpacking and
   // rexecute if we simply returned then we'd deopt as if any call we
   // patched had just returned.
-  AddressLiteral dest(deopt_blob->unpack_with_reexecution());
-  __ load_const_optimized(Z_R1_scratch, dest);
+#if INCLUDE_CDS
+  if (CDSConfig::is_dumping_aot_cache()) {
+    __ load_const(Z_R1_scratch, AddressLiteral(deopt_blob->unpack_with_reexecution(),
+                                               runtime_call_Relocation::spec()));
+  } else
+#endif
+  {
+    __ load_const_optimized(Z_R1_scratch, deopt_blob->unpack_with_reexecution());
+  }
   __ z_br(Z_R1_scratch);
 
   return oop_maps;
@@ -858,8 +880,15 @@ OopMapSet* Runtime1::generate_code_for(StubId id, StubAssembler* sasm) {
         restore_live_registers(sasm);
         DeoptimizationBlob* deopt_blob = SharedRuntime::deopt_blob();
         assert(deopt_blob != nullptr, "deoptimization blob must have been created");
-        AddressLiteral dest(deopt_blob->unpack_with_reexecution());
-        __ load_const_optimized(Z_R1_scratch, dest);
+#if INCLUDE_CDS
+        if (CDSConfig::is_dumping_aot_cache()) {
+          __ load_const(Z_R1_scratch, AddressLiteral(deopt_blob->unpack_with_reexecution(),
+                                                     runtime_call_Relocation::spec()));
+        } else
+#endif
+        {
+          __ load_const_optimized(Z_R1_scratch, deopt_blob->unpack_with_reexecution());
+        }
         __ z_br(Z_R1_scratch);
       }
       break;
@@ -993,7 +1022,14 @@ OopMapSet* Runtime1::generate_code_for(StubId id, StubAssembler* sasm) {
         DeoptimizationBlob* deopt_blob = SharedRuntime::deopt_blob();
         assert(deopt_blob != nullptr, "deoptimization blob must have been created");
 
-        __ load_const_optimized(Z_R1_scratch, deopt_blob->unpack_with_reexecution());
+#if INCLUDE_CDS
+        if (CDSConfig::is_dumping_aot_cache()) {
+          __ load_const(Z_R1_scratch, AddressLiteral(deopt_blob->unpack_with_reexecution(), runtime_call_Relocation::spec()));
+        } else
+#endif
+        {
+          __ load_const_optimized(Z_R1_scratch, deopt_blob->unpack_with_reexecution());
+        }
         __ z_br(Z_R1_scratch);
       }
       break;

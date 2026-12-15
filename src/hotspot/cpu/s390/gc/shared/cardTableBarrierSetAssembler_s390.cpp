@@ -24,12 +24,17 @@
  */
 
 #include "asm/macroAssembler.inline.hpp"
+#include "cds/cdsConfig.hpp"
+#include "code/aotCodeCache.hpp"
 #include "gc/shared/barrierSet.hpp"
 #include "gc/shared/cardTable.hpp"
 #include "gc/shared/cardTableBarrierSet.hpp"
 #include "gc/shared/cardTableBarrierSetAssembler.hpp"
 #include "interpreter/interp_masm.hpp"
 #include "runtime/jniHandles.hpp"
+#if INCLUDE_G1GC
+#include "gc/g1/g1ThreadLocalData.hpp"
+#endif
 
 #define __ masm->
 
@@ -42,6 +47,27 @@
 #define BIND(label) bind(label); BLOCK_COMMENT(#label ":")
 
 #define TIMES_OOP (UseCompressedOops ? Address::times_4 : Address::times_8)
+
+
+static void load_card_table_base(MacroAssembler* masm, Register reg) {
+#if INCLUDE_G1GC
+  if (UseG1GC) {
+    // G1 keeps the card table base in thread-local data. Loading it this way
+    // also makes the generated code safe for the AOT code cache.
+    __ z_lg(reg, Address(Z_thread, in_bytes(G1ThreadLocalData::card_table_base_offset())));
+    return;
+  }
+#endif
+  CardTableBarrierSet* ctbs = CardTableBarrierSet::barrier_set();
+#if INCLUDE_CDS
+  if (AOTCodeCache::is_on_for_dump() && (UseSerialGC || UseParallelGC)) {
+    __ load_const(reg, ExternalAddress(AOTRuntimeConstants::card_table_base_address()));
+    __ z_lg(reg, 0, reg);
+    return;
+  }
+#endif
+  __ load_const_optimized(reg, (address)ctbs->card_table_base_const());
+}
 
 void CardTableBarrierSetAssembler::arraycopy_prologue(MacroAssembler* masm, DecoratorSet decorators, BasicType type,
                                                       Register src, Register dst, Register count) {
@@ -104,7 +130,7 @@ void CardTableBarrierSetAssembler::gen_write_ref_array_post_barrier(MacroAssembl
   __ add2reg_with_index(count, -BytesPerHeapOop, count, addr);
 
   // Get base address of card table.
-  __ load_const_optimized(Z_R1, (address)ctbs->card_table_base_const());
+  load_card_table_base(masm, Z_R1);
 
   // count = (count>>shift) - (addr>>shift)
   __ z_srlg(addr,  addr,  CardTable::card_shift());
@@ -183,7 +209,14 @@ void CardTableBarrierSetAssembler::store_check(MacroAssembler* masm, Register st
   assert_different_registers(store_addr, tmp);
 
   __ z_srlg(store_addr, store_addr, CardTable::card_shift());
-  __ load_absolute_address(tmp, (address)ctbs->card_table_base_const());
+#if INCLUDE_CDS
+  if (AOTCodeCache::is_on_for_dump()) {
+    load_card_table_base(masm, tmp);
+  } else
+#endif
+  {
+    __ load_absolute_address(tmp, (address)ctbs->card_table_base_const());
+  }
   __ z_agr(store_addr, tmp);
   __ z_mvi(0, store_addr, CardTable::dirty_card_val());
 }

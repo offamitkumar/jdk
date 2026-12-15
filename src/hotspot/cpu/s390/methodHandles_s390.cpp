@@ -176,7 +176,7 @@ void MethodHandles::jump_from_method_handle(MacroAssembler* _masm, Register meth
 
   __ bind(L_no_such_method);
   assert(SharedRuntime::throw_AbstractMethodError_entry() != nullptr, "not yet generated!");
-  __ load_const_optimized(target, SharedRuntime::throw_AbstractMethodError_entry());
+  __ load_const(target, AddressLiteral(SharedRuntime::throw_AbstractMethodError_entry(), runtime_call_Relocation::spec()));
   __ z_br(target);
 }
 
@@ -538,7 +538,7 @@ void MethodHandles::generate_method_handle_dispatch(MacroAssembler* _masm,
       __ bind(L_no_such_interface);
 
       // Throw exception.
-      __ load_const_optimized(Z_R1, SharedRuntime::throw_IncompatibleClassChangeError_entry());
+      __ load_const(Z_R1, AddressLiteral(SharedRuntime::throw_IncompatibleClassChangeError_entry(), runtime_call_Relocation::spec()));
       __ z_br(Z_R1);
       break;
     }

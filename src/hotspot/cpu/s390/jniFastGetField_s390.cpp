@@ -131,7 +131,7 @@ address JNI_FastGetField::generate_fast_get_int_field0(BasicType type) {
     default:        ShouldNotReachHere();
       slow_case_addr = nullptr;  // unreachable
   }
-  __ load_const_optimized(Robj, slow_case_addr);
+  __ load_const(Robj, AddressLiteral(slow_case_addr, runtime_call_Relocation::spec()));
   __ z_br(Robj); // tail call
 
   __ invalidate_icache();

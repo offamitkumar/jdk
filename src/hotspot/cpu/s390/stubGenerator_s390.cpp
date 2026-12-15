@@ -824,8 +824,12 @@ class StubGenerator: public StubCodeGenerator {
   //    Z_ARG2    - to
   //    Z_ARG3    - element count
   void array_overlap_test(address disjoint_copy_target, int log2_elem_size) {
-    __ MacroAssembler::compare_and_branch_optimized(Z_ARG2, Z_ARG1, Assembler::bcondNotHigh,
-                                                    disjoint_copy_target, /*len64=*/true, /*has_sign=*/false);
+    // Keep this as a relative branch. Source and target are copied together
+    // when this stub blob is restored from the AOT code cache, so the
+    // relative displacement remains valid. An absolute branch target would
+    // otherwise be baked in during assembly and become stale in production.
+    __ z_clgr(Z_ARG2, Z_ARG1);
+    __ z_brcl(Assembler::bcondNotHigh, disjoint_copy_target);
 
     Register index = Z_ARG3;
     if (log2_elem_size > 0) {
@@ -834,8 +838,8 @@ class StubGenerator: public StubCodeGenerator {
     }
     __ add2reg_with_index(Z_R1, 0, index, Z_ARG1);  // First byte after "from" range.
 
-    __ MacroAssembler::compare_and_branch_optimized(Z_R1, Z_ARG2, Assembler::bcondNotHigh,
-                                                    disjoint_copy_target, /*len64=*/true, /*has_sign=*/false);
+    __ z_clgr(Z_R1, Z_ARG2);
+    __ z_brcl(Assembler::bcondNotHigh, disjoint_copy_target);
 
     // Destructive overlap: let caller generate code for that.
   }
@@ -3525,7 +3529,7 @@ class StubGenerator: public StubCodeGenerator {
     NearLabel L_thaw_success;
     __ z_ltgr(Z_RET, Z_RET);
     __ branch_optimized(Assembler::bcondNotEqual, L_thaw_success);
-    __ load_const_optimized(Z_R1_scratch, (SharedRuntime::throw_StackOverflowError_entry()));
+    __ load_const(Z_R1_scratch, AddressLiteral(SharedRuntime::throw_StackOverflowError_entry(), runtime_call_Relocation::spec()));
     __ call(Z_R1_scratch);
     __ bind(L_thaw_success);
 

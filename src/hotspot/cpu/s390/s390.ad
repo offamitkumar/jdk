@@ -1143,14 +1143,11 @@ void MachPrologNode::emit(C2_MacroAssembler *masm, PhaseRegAlloc *ra_) const {
     Label L_skip_barrier;
     Register klass = Z_R1_scratch;
 
-    // Notify OOP recorder. AOT preloaded code needs the relocation because
-    // the metadata address is not valid in the production run.
+    // The relocation is required for any code that can be loaded from the
+    // AOT code cache: the archived metadata address is not valid in the
+    // production run.
     AddressLiteral md = __ constant_metadata_address(C->method()->holder()->constant_encoding());
-    if (C->for_aot_preload()) {
-      __ load_const(klass, md);
-    } else {
-      __ load_const_optimized(klass, md.value());
-    }
+    __ load_const(klass, md);
     __ clinit_barrier(klass, Z_thread, &L_skip_barrier /*L_fast_path*/);
 
     __ load_const(klass, AddressLiteral(SharedRuntime::get_handle_wrong_method_stub(),
@@ -1711,8 +1708,11 @@ int HandlerImpl::emit_deopt_handler(C2_MacroAssembler* masm) {
   __ bind(start);
 
   // Size_deopt_handler() must be exact on zarch, so for simplicity
-  // we do not use load_const_opt here.
-  __ load_const(Z_R1, SharedRuntime::deopt_blob()->unpack());
+  // we do not use load_const_opt here. The runtime_call relocation is
+  // required so the target is patched when this nmethod is loaded from
+  // the AOT code cache.
+  __ load_const(Z_R1, AddressLiteral(SharedRuntime::deopt_blob()->unpack(),
+                                     runtime_call_Relocation::spec()));
   __ call(Z_R1);
 
   int entry_offset = __ offset();
@@ -4559,12 +4559,15 @@ instruct loadConP_pcrelTOC(iRegP dst, immP src) %{
         return;
       }
     } else {          // Non-oop pointers, e.g. card mark base, heap top.
-      address long_address = __ long_constant((jlong)$src$$constant);
-      if (long_address == nullptr) {
+      // These addresses may refer to runtime fields or other external
+      // addresses that move between assembly and production. Record an
+      // external word relocation so AOT loading patches the value.
+      AddressLiteral a((address)$src$$constant, relocInfo::external_word_type);
+      bool success = __ load_relocated_const_from_toc($dst$$Register, a);
+      if (!success) {
         Compile::current()->env()->record_out_of_memory_failure();
         return;
       }
-      __ load_long_pcrelative($dst$$Register, long_address);
     }
   %}
   ins_pipe(pipe_class_dummy);
@@ -10128,7 +10131,8 @@ instruct ForwardExceptionjmp() %{
   format %{ "Jmp    forward_exception_stub" %}
   ins_encode %{
     __ set_inst_mark();
-    __ load_const_optimized(Z_R1_scratch, (address)StubRoutines::forward_exception_entry());
+    __ load_const(Z_R1_scratch, AddressLiteral(StubRoutines::forward_exception_entry(),
+                                               runtime_call_Relocation::spec()));
     __ z_br(Z_R1_scratch);
     __ clear_inst_mark();
   %}
@@ -10156,7 +10160,8 @@ instruct RethrowException() %{
   format %{ "Jmp    rethrow_stub" %}
   ins_encode %{
     __ set_inst_mark();
-    __ load_const_optimized(Z_R1_scratch, (address)OptoRuntime::rethrow_stub());
+    __ load_const(Z_R1_scratch, AddressLiteral(OptoRuntime::rethrow_stub(),
+                                               runtime_call_Relocation::spec()));
     __ z_br(Z_R1_scratch);
     __ clear_inst_mark();
   %}
@@ -10191,8 +10196,9 @@ instruct partialSubtypeCheck(rarg1RegP index, rarg2RegP sub, rarg3RegP super, fl
   // TODO: s390 port size(FIXED_SIZE);
   format %{ "  CALL   PartialSubtypeCheck\n" %}
   ins_encode %{
-    AddressLiteral stub_address(StubRoutines::zarch::partial_subtype_check());
-    __ load_const_optimized(Z_ARG4, stub_address);
+    AddressLiteral stub_address(StubRoutines::zarch::partial_subtype_check(),
+                                runtime_call_Relocation::spec());
+    __ load_const(Z_ARG4, stub_address);
     __ z_basr(Z_R14, Z_ARG4);
   %}
   ins_pipe(pipe_class_dummy);
@@ -10238,8 +10244,9 @@ instruct partialSubtypeCheckConstSuper(rarg2RegP sub, rarg1RegP super, immP supe
                                              $temp1$$Register, $temp2$$Register, $temp3$$Register,
                                              $temp4$$Register, $result$$Register, super_klass_slot);
     } else {
-      AddressLiteral stub_address(StubRoutines::lookup_secondary_supers_table_stub(super_klass_slot));
-      __ load_const_optimized(Z_ARG4, stub_address);
+      AddressLiteral stub_address(StubRoutines::lookup_secondary_supers_table_stub(super_klass_slot),
+                                  runtime_call_Relocation::spec());
+      __ load_const(Z_ARG4, stub_address);
       __ z_basr(Z_R14, Z_ARG4);
     }
 

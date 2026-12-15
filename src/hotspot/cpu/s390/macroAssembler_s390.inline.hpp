@@ -29,8 +29,10 @@
 #include "asm/assembler.inline.hpp"
 #include "asm/macroAssembler.hpp"
 #include "asm/codeBuffer.hpp"
+#include "cds/cdsConfig.hpp"
 #include "code/codeCache.hpp"
 #include "runtime/javaThread.hpp"
+#include "runtime/os.hpp"
 
 // Simplified shift operations for single register operands, constant shift amount.
 inline void MacroAssembler::lshift(Register r, int places, bool is_DW) {
@@ -99,6 +101,22 @@ inline void MacroAssembler::load_const(Register t, const AddressLiteral& a) {
 }
 
 inline void MacroAssembler::load_const_optimized(Register t, long x) {
+#if INCLUDE_CDS
+  if (t != Z_R0 && CDSConfig::is_dumping_aot_code() && code() != nullptr &&
+      code()->insts()->allocates((address)x)) {
+    // The constant is an address inside the code being generated. Emit a
+    // relocation so it is adjusted when this code is restored from the AOT
+    // code cache at a different address.
+    load_const(t, AddressLiteral((address)x, relocInfo::internal_word_type));
+    return;
+  }
+  if (t != Z_R0 && CDSConfig::is_dumping_aot_code() && CodeCache::contains((void*)x)) {
+    // The constant is an external code address. Relocate it through the AOT
+    // code address table.
+    load_const(t, AddressLiteral((address)x, runtime_call_Relocation::spec()));
+    return;
+  }
+#endif
   (void) load_const_optimized_rtn_len(t, x, true);
 }
 

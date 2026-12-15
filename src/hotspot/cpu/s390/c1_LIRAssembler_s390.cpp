@@ -260,7 +260,7 @@ int LIR_Assembler::emit_unwind_handler() {
   // Z_EXC_PC: exception pc
 
   // Dispatch to the unwind logic.
-  __ load_const_optimized(Z_R5, Runtime1::entry_for (StubId::c1_unwind_exception_id));
+  __ load_const(Z_R5, AddressLiteral(Runtime1::entry_for(StubId::c1_unwind_exception_id), runtime_call_Relocation::spec()));
   __ z_br(Z_R5);
 
   // Emit the slow path assembly.
@@ -2062,7 +2062,7 @@ void LIR_Assembler::emit_arraycopy(LIR_OpArrayCopy* op) {
     assert(Z_ARG5 == length,  "assumption");
 #ifndef PRODUCT
     if (PrintC1Statistics) {
-      __ load_const_optimized(Z_R1_scratch, (address)&Runtime1::_generic_arraycopystub_cnt);
+      __ load_const(Z_R1_scratch, ExternalAddress((address)&Runtime1::_generic_arraycopystub_cnt));
       __ add2mem_32(Address(Z_R1_scratch), 1, Z_R0_scratch);
     }
 #endif
@@ -2271,7 +2271,7 @@ void LIR_Assembler::emit_arraycopy(LIR_OpArrayCopy* op) {
         if (PrintC1Statistics) {
           NearLabel failed;
           __ compareU32_and_branch(Z_RET, (intptr_t)0, Assembler::bcondNotEqual, failed);
-          __ load_const_optimized(Z_R1_scratch, (address)&Runtime1::_arraycopy_checkcast_cnt);
+          __ load_const(Z_R1_scratch, ExternalAddress((address)&Runtime1::_arraycopy_checkcast_cnt));
           __ add2mem_32(Address(Z_R1_scratch), 1, Z_R0_scratch);
           __ bind(failed);
         }
@@ -2281,7 +2281,7 @@ void LIR_Assembler::emit_arraycopy(LIR_OpArrayCopy* op) {
 
 #ifndef PRODUCT
         if (PrintC1Statistics) {
-          __ load_const_optimized(Z_R1_scratch, (address)&Runtime1::_arraycopy_checkcast_attempt_cnt);
+          __ load_const(Z_R1_scratch, ExternalAddress((address)&Runtime1::_arraycopy_checkcast_attempt_cnt));
           __ add2mem_32(Address(Z_R1_scratch), 1, Z_R0_scratch);
         }
 #endif
@@ -2339,7 +2339,7 @@ void LIR_Assembler::emit_arraycopy(LIR_OpArrayCopy* op) {
 
 #ifndef PRODUCT
   if (PrintC1Statistics) {
-    __ load_const_optimized(Z_R1_scratch, Runtime1::arraycopy_count_address(basic_type));
+    __ load_const(Z_R1_scratch, ExternalAddress(Runtime1::arraycopy_count_address(basic_type)));
     __ add2mem_32(Address(Z_R1_scratch), 1, Z_R0_scratch);
   }
 #endif
@@ -3122,7 +3122,7 @@ void LIR_Assembler::emit_updatecrc32(LIR_OpUpdateCRC32* op) {
 
   assert_different_registers(val, crc, res);
 
-  __ load_const_optimized(res, StubRoutines::crc_table_addr());
+  __ load_const(res, ExternalAddress(StubRoutines::crc_table_addr()));
   __ kernel_crc32_singleByteReg(crc, val, res, true);
   __ z_lgfr(res, crc);
 }

@@ -716,6 +716,10 @@ void ZBarrierSetAssembler::generate_c1_load_barrier_stub(LIR_Assembler* ce,
   Register ref_addr = noreg;
   Register temp = noreg;
 
+  // Re-read the reference from memory. The fast path may have consumed or
+  // transformed the value before branching to the slow path.
+  __ z_lg(ref, ce->as_Address(stub->ref_addr()->as_address_ptr()));
+
   if (stub->tmp()->is_valid()) {
     //Load address into tmp register
     ce->leal(stub->ref_addr(), stub->tmp());
@@ -994,15 +998,30 @@ void ZBarrierSetAssembler::check_oop(MacroAssembler *masm, Register obj, const c
 
   assert_different_registers(obj, Z_R1);
 
-  int nbytes_save = 3 * BytesPerWord;
+  // Need slots for R1, R0, R6 and the condition code. The condition code
+  // must survive this sequence: C1 may emit check_oop between a comparison
+  // and the branch that consumes its result.
+  int nbytes_save = 6 * BytesPerWord;
   int offset = 0;
 
-  __ push_frame(nbytes_save);               offset += 8;
-  __ save_return_pc();                      offset += 8;
+  __ save_return_pc();
+  // Push the frame without clobbering the condition code or Z_R0.
+  // Z_R14 is free because save_return_pc() has already saved it.
+  __ z_lgr(Z_R14, Z_SP);
+  __ z_lay(Z_SP, -nbytes_save, Z_SP);
+  __ z_stg(Z_R14, _z_abi(callers_sp), Z_SP); offset += 8;
 
-  __ z_stg(Z_R1, offset, Z_SP);
+  __ z_stg(Z_R1, offset, Z_SP);             offset += 8; // 16
+  __ z_stg(Z_R0, offset, Z_SP);             offset += 8; // 24
+  __ z_stg(Z_R6, offset, Z_SP);             offset += 8; // 32
 
-  NearLabel done, skip_uncolor;
+  NearLabel done, skip_uncolor, cc_saved;
+  __ z_mvi(Address(Z_SP, offset), 2);       // 40: equal
+  __ z_bre(cc_saved);
+  __ z_mvi(Address(Z_SP, offset), 4);       // higher
+  __ z_brh(cc_saved);
+  __ z_mvi(Address(Z_SP, offset), 1);       // lower
+  __ bind(cc_saved);
   // Skip (colored) null
   __ z_srlg(Z_R1, obj, ZPointerLoadShift);
   __ z_ltgr(Z_R1, Z_R1);
@@ -1020,9 +1039,12 @@ void ZBarrierSetAssembler::check_oop(MacroAssembler *masm, Register obj, const c
   __ bind(done);
 
   offset = 8;
-  __ restore_return_pc();                  offset += 8;
-  __ z_lg(Z_R1, offset, Z_SP);
+  __ z_lg(Z_R1, offset, Z_SP);             offset += 8; // 16
+  __ z_lg(Z_R0, offset, Z_SP);             offset += 8; // 24
+  __ z_lg(Z_R6, offset, Z_SP);             offset += 8; // 32
+  __ z_cli(Address(Z_SP, offset), 2);      // 40: restore condition code
   __ pop_frame();
+  __ restore_return_pc();
 }
 
 #undef __

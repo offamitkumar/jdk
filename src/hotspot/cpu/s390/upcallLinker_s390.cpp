@@ -216,7 +216,7 @@ address UpcallLinker::make_upcall_stub(jobject receiver, Symbol* signature,
 
   __ block_comment("load_target {");
   __ load_const_optimized(Z_ARG1, (intptr_t)receiver);
-  __ load_const_optimized(call_target_address, StubRoutines::upcall_stub_load_target());
+  __ load_const(call_target_address, AddressLiteral(StubRoutines::upcall_stub_load_target(), runtime_call_Relocation::spec()));
   __ call(call_target_address); // load taget Method* into Z_method
   __ block_comment("} load_target");
 

@@ -124,7 +124,7 @@ void G1BarrierSetAssembler::gen_write_ref_array_post_barrier(MacroAssembler* mas
     // Tail call: call c and return to stub caller.
     __ lgr_if_needed(Z_ARG1, addr);
     __ lgr_if_needed(Z_ARG2, count);
-    __ load_const(Z_R1, entry_point);
+    __ load_const(Z_R1, AddressLiteral(entry_point, runtime_call_Relocation::spec()));
     __ z_br(Z_R1); // Branch without linking, callee will return to stub caller.
   }
 }

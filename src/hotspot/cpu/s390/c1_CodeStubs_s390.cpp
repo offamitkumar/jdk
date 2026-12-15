@@ -23,6 +23,7 @@
  *
  */
 
+#include "code/aotCodeCache.hpp"
 #include "asm/macroAssembler.inline.hpp"
 #include "c1/c1_CodeStubs.hpp"
 #include "c1/c1_FrameMap.hpp"
@@ -57,7 +58,14 @@ void C1SafepointPollStub::emit_code(LIR_Assembler* ce) {
   __ add2reg(Z_R1_scratch, safepoint_offset() - current_offset);
   __ z_stg(Z_R1_scratch, Address(Z_thread, JavaThread::saved_exception_pc_offset()));
 
-  __ load_const_optimized(Z_R1_scratch, (intptr_t)stub);
+#if INCLUDE_CDS
+  if (CDSConfig::is_dumping_aot_cache()) {
+    __ load_const(Z_R1_scratch, AddressLiteral((address)stub, runtime_call_Relocation::spec()));
+  } else
+#endif
+  {
+    __ load_const_optimized(Z_R1_scratch, (intptr_t)stub);
+  }
   __ z_br(Z_R1_scratch);
 }
 
@@ -543,7 +551,7 @@ void ArrayCopyStub::emit_code(LIR_Assembler* ce) {
 
 #ifndef PRODUCT
   if (PrintC1Statistics) {
-    __ load_const_optimized(Z_R1_scratch, (address)&Runtime1::_arraycopy_slowcase_cnt);
+    __ load_const(Z_R1_scratch, ExternalAddress((address)&Runtime1::_arraycopy_slowcase_cnt));
     __ add2mem_32(Address(Z_R1_scratch), 1, Z_R0_scratch);
   }
 #endif

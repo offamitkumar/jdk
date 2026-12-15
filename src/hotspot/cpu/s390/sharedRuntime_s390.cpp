@@ -1153,7 +1153,7 @@ static void gen_c2i_adapter(MacroAssembler *masm,
 
       __ clear_mem(Address(Z_thread, JavaThread::vm_result_oop_offset()), sizeof(oop));
       __ z_lg(Z_R2, Address(Z_thread, Thread::pending_exception_offset()));
-      __ load_const_optimized(Z_R1_scratch, StubRoutines::forward_exception_entry());
+      __ load_const(Z_R1_scratch, AddressLiteral(StubRoutines::forward_exception_entry(), runtime_call_Relocation::spec()));
       __ z_br(Z_R1_scratch);
 
       __ bind(no_exception);
@@ -1369,6 +1369,18 @@ static int reg2offset(VMReg r) {
   return reg2slot(r) * VMRegImpl::stack_slot_size;
 }
 
+
+static const char* verify_oop_arg_messages[] = {
+  "verify_oop arg 0",  "verify_oop arg 1",  "verify_oop arg 2",  "verify_oop arg 3",
+  "verify_oop arg 4",  "verify_oop arg 5",  "verify_oop arg 6",  "verify_oop arg 7",
+  "verify_oop arg 8",  "verify_oop arg 9",  "verify_oop arg 10", "verify_oop arg 11",
+  "verify_oop arg 12", "verify_oop arg 13", "verify_oop arg 14", "verify_oop arg 15",
+  "verify_oop arg 16", "verify_oop arg 17", "verify_oop arg 18", "verify_oop arg 19",
+  "verify_oop arg 20", "verify_oop arg 21", "verify_oop arg 22", "verify_oop arg 23",
+  "verify_oop arg 24", "verify_oop arg 25", "verify_oop arg 26", "verify_oop arg 27",
+  "verify_oop arg 28", "verify_oop arg 29", "verify_oop arg 30", "verify_oop arg 31"
+};
+
 static void verify_oop_args(MacroAssembler *masm,
                             int total_args_passed,
                             const BasicType *sig_bt,
@@ -1380,11 +1392,7 @@ static void verify_oop_args(MacroAssembler *masm,
       VMReg r = regs[i].first();
       assert(r->is_valid(), "bad oop arg");
 
-      if (r->is_stack()) {
-        __ z_lg(Z_R0_scratch,
-                Address(Z_SP, r->reg2stack() * VMRegImpl::stack_slot_size + wordSize));
-        __ verify_oop(Z_R0_scratch, FILE_AND_LINE);
-      } else {
+      if (!r->is_stack()) {
         __ verify_oop(r->as_Register(), FILE_AND_LINE);
       }
     }
@@ -2042,7 +2050,7 @@ static void gen_continuation_enter(MacroAssembler* masm,
 
   __ bind(L_thaw);
   ContinuationEntry::_thaw_call_pc_offset = __ pc() - start;
-  __ load_const_optimized(Z_R1_scratch, StubRoutines::cont_thaw());
+  __ load_const(Z_R1_scratch, AddressLiteral(StubRoutines::cont_thaw(), runtime_call_Relocation::spec()));
   __ call(Z_R1_scratch);
   oop_maps->add_gc_map(__ pc() - start, map->deep_copy());
   ContinuationEntry::_return_pc_offset = __ pc() - start;
@@ -2164,7 +2172,7 @@ static void gen_continuation_yield(MacroAssembler* masm,
     __ z_bre(L_return); // return if no exception is pending
     __ pop_frame();
     __ restore_return_pc();
-    __ load_const_optimized(Z_R1_scratch, StubRoutines::forward_exception_entry());
+    __ load_const(Z_R1_scratch, AddressLiteral(StubRoutines::forward_exception_entry(), runtime_call_Relocation::spec()));
     __ z_br(Z_R1_scratch);
 }
 
@@ -2672,7 +2680,7 @@ nmethod *SharedRuntime::generate_native_wrapper(MacroAssembler *masm,
 
     // Do the call.
     __ push_cont_fastpath();
-    __ load_const_optimized(Z_R1_scratch, CAST_FROM_FN_PTR(address, SharedRuntime::complete_monitor_locking_C));
+    __ load_const(Z_R1_scratch, AddressLiteral(CAST_FROM_FN_PTR(address, SharedRuntime::complete_monitor_locking_C), runtime_call_Relocation::spec()));
     __ call(Z_R1_scratch);
     __ pop_cont_fastpath();
 
@@ -2872,7 +2880,7 @@ nmethod *SharedRuntime::generate_native_wrapper(MacroAssembler *masm,
     __ add2reg(Z_ARG2, lock_offset, Z_SP);
     __ z_lgr(Z_ARG3, Z_thread);
 
-    __ load_const_optimized(Z_R1_scratch, CAST_FROM_FN_PTR(address, SharedRuntime::complete_monitor_unlocking_C));
+    __ load_const(Z_R1_scratch, AddressLiteral(CAST_FROM_FN_PTR(address, SharedRuntime::complete_monitor_unlocking_C), runtime_call_Relocation::spec()));
 
     __ call(Z_R1_scratch);
 
@@ -2956,7 +2964,7 @@ nmethod *SharedRuntime::generate_native_wrapper(MacroAssembler *masm,
   // return PC.
   __ bind(handle_pending_exception);
   __ pop_frame();
-  __ load_const_optimized(Z_R1_scratch, StubRoutines::forward_exception_entry());
+  __ load_const(Z_R1_scratch, AddressLiteral(StubRoutines::forward_exception_entry(), runtime_call_Relocation::spec()));
   __ restore_return_pc();
   __ z_br(Z_R1_scratch);
 
@@ -3772,7 +3780,7 @@ SafepointBlob* SharedRuntime::generate_handler_blob(StubId id, address call_ptr)
 
   // Jump to forward_exception_entry, with the issuing PC in Z_R14
   // so it looks like the original nmethod called forward_exception_entry.
-  __ load_const_optimized(Z_R1_scratch, StubRoutines::forward_exception_entry());
+  __ load_const(Z_R1_scratch, AddressLiteral(StubRoutines::forward_exception_entry(), runtime_call_Relocation::spec()));
   __ z_br(Z_R1_scratch);
 
   // No exception case
@@ -3884,7 +3892,7 @@ RuntimeStub* SharedRuntime::generate_resolve_blob(StubId id, address destination
 
   __ z_lgr(Z_R2, Z_R0); // pending_exception
   __ clear_mem(Address(Z_thread, JavaThread::vm_result_oop_offset()), sizeof(jlong));
-  __ load_const_optimized(Z_R1_scratch, StubRoutines::forward_exception_entry());
+  __ load_const(Z_R1_scratch, AddressLiteral(StubRoutines::forward_exception_entry(), runtime_call_Relocation::spec()));
   __ z_br(Z_R1_scratch);
 
   // -------------
@@ -3974,7 +3982,7 @@ RuntimeStub* SharedRuntime::generate_throw_exception(StubId id, address runtime_
   __ pop_frame();
   __ restore_return_pc();
 
-  __ load_const_optimized(Z_R1, StubRoutines::forward_exception_entry());
+  __ load_const(Z_R1, AddressLiteral(StubRoutines::forward_exception_entry(), runtime_call_Relocation::spec()));
   __ z_br(Z_R1);
 
   RuntimeStub* stub =
